@@ -246,6 +246,8 @@ Setting `spec.constraints.disruption.emergencyOverride: true` on any `WorkloadCl
 
 > **WARNING:** Because both `vpoddisruption.gke.io` and `vworkloadclassguardrail-v1.kb.io` run with `failurePolicy: Fail`, toggling `emergencyOverride: true` requires a healthy controller-manager. If the manager is down and blocking drains or `WorkloadClassGuardrail` updates, remove the validating webhook configuration and managed Per-Pod PDBs directly:
 > ```sh
+> # Kustomize / dist/install.yaml name (for Helm installs, use <release-fullname>-validating-webhook-configuration,
+> # or find the exact name with: kubectl get validatingwebhookconfiguration)
 > kubectl delete validatingwebhookconfiguration workload-class-validating-webhook-configuration
 > kubectl delete pdb -A -l workloads.gke.io/pod-uid
 > ```
