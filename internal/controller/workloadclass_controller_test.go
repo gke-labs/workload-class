@@ -1956,6 +1956,93 @@ func TestCalculateReadinessBestMatchAndTerminalPods(t *testing.T) {
 	}
 }
 
+type podListCountingClient struct {
+	client.Client
+	podLists int
+}
+
+func (c *podListCountingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.PodList); ok {
+		c.podLists++
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func TestCalculateReadinessWithPods_ReusesPreloadedPods(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme(corev1) error = %v", err)
+	}
+	if err := workloadsv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme(workloadsv1) error = %v", err)
+	}
+
+	now := time.Now().UTC()
+	today := now.Weekday().String()
+	wc := &workloadsv1.WorkloadClass{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "app-wc",
+			Namespace:         "default",
+			CreationTimestamp: metav1.NewTime(now.Add(-48 * time.Hour)),
+		},
+		Spec: workloadsv1.WorkloadClassSpec{
+			PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			DisruptionPolicy: workloadsv1.DisruptionPolicy{
+				MinInitialRunDurationDays: 1,
+				AllowedDisruptionWindows: []workloadsv1.DisruptionWindow{
+					{Name: "today", DaysOfWeek: []string{today}, StartTime: "00:00", EndTime: "23:59", TimeZone: "UTC"},
+				},
+			},
+		},
+	}
+	youngPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "web-0",
+			Namespace:         "default",
+			Labels:            map[string]string{"app": "web"},
+			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	counter := &podListCountingClient{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
+			wc, youngPod,
+		).Build(),
+	}
+	r := &WorkloadClassReconciler{Client: counter, Scheme: scheme}
+
+	// Unvalidated condition skips Pod listing and reports hasMatchedPods=false.
+	invalidCond := metav1.Condition{Type: workloadsv1.ConditionTypeDisruptionValidated, Status: metav1.ConditionFalse, Reason: workloadsv1.ReasonValidationFailed}
+	if _, _, loaded, err := r.nextLastDisruptionTime(t.Context(), wc.DeepCopy(), &invalidCond); err != nil || loaded || counter.podLists != 0 {
+		t.Fatalf("unvalidated nextLastDisruptionTime() = (loaded=%v, podLists=%d, err=%v), want (false, 0, nil)", loaded, counter.podLists, err)
+	}
+
+	// Validated condition loads matched Pods once; passing them to calculateReadinessWithPods avoids a second list.
+	validCond := metav1.Condition{Type: workloadsv1.ConditionTypeDisruptionValidated, Status: metav1.ConditionTrue, Reason: workloadsv1.ReasonValidationPassed}
+	wcCopy := wc.DeepCopy()
+	_, matched, loaded, err := r.nextLastDisruptionTime(t.Context(), wcCopy, &validCond)
+	if err != nil || !loaded || counter.podLists != 1 {
+		t.Fatalf("validated nextLastDisruptionTime() = (loaded=%v, podLists=%d, err=%v), want (true, 1, nil)", loaded, counter.podLists, err)
+	}
+	readiness, _, err := r.calculateReadinessWithPods(t.Context(), wcCopy, matched, loaded)
+	if err != nil || readiness != workloadsv1.ReadinessNotReady || counter.podLists != 1 {
+		t.Fatalf("calculateReadinessWithPods(preloaded) = (%v, podLists=%d, err=%v), want (NotReady, 1, nil)", readiness, counter.podLists, err)
+	}
+
+	// Preloaded empty slice also skips re-listing.
+	readiness, _, err = r.calculateReadinessWithPods(t.Context(), wc.DeepCopy(), nil, true)
+	if err != nil || readiness != workloadsv1.ReadinessReady || counter.podLists != 1 {
+		t.Fatalf("calculateReadinessWithPods(empty preloaded) = (%v, podLists=%d, err=%v), want (Ready, 1, nil)", readiness, counter.podLists, err)
+	}
+
+	// When hasMatchedPods=false, calculateReadinessWithPods falls back to listing Pods.
+	readiness, _, err = r.calculateReadinessWithPods(t.Context(), wc.DeepCopy(), nil, false)
+	if err != nil || readiness != workloadsv1.ReadinessNotReady || counter.podLists != 2 {
+		t.Fatalf("calculateReadinessWithPods(not preloaded) = (%v, podLists=%d, err=%v), want (NotReady, 2, nil)", readiness, counter.podLists, err)
+	}
+}
+
 func TestNamespaceEnforcedClassPredicate(t *testing.T) {
 	withDefault := func(value string) *corev1.Namespace {
 		n := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", Labels: map[string]string{"other": "label"}}}
