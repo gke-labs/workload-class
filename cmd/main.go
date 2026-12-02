@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -44,6 +45,7 @@ import (
 
 	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/internal/controller"
+	wcmetrics "github.com/gke-labs/workload-class/internal/metrics"
 	"github.com/gke-labs/workload-class/internal/utils"
 	internalwebhook "github.com/gke-labs/workload-class/internal/webhook"
 	webhookv1 "github.com/gke-labs/workload-class/internal/webhook/v1"
@@ -96,6 +98,9 @@ func main() {
 	var enableHTTP2 bool
 	var kubeAPIQPS float64
 	var kubeAPIBurst int
+	var enableInitialResources bool
+	var enableResourceManagement bool
+	var coordinatedHPAVPAResources string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -122,6 +127,17 @@ func main() {
 		"Burst limit when talking to the Kubernetes API server. 0 keeps controller-runtime's default "+
 			"(client-side limiting disabled); a positive value sets the client-side burst; "+
 			"a negative value (e.g. -1) is passed through.")
+	flag.BoolVar(&enableResourceManagement, "enable-resource-management", true,
+		"If set, the manager creates and manages the autoscalers that the resourceManagement of a WorkloadClass asks "+
+			"for on the Deployments and StatefulSets it governs. Use --enable-resource-management=false to turn this off; "+
+			"existing managed autoscalers are then left as they are.")
+	flag.StringVar(&coordinatedHPAVPAResources, "coordinated-hpa-vpa-resources", "",
+		"Comma-separated list of the resources (cpu, memory) for which the platform coordinates horizontal scaling on "+
+			"utilization with rightsizing. By default, a resource whose utilization a WorkloadClass scales on is left out "+
+			"of rightsizing. Only list a resource if the platform keeps the two autoscalers from fighting over its request.")
+	flag.BoolVar(&enableInitialResources, "enable-initial-resources", true,
+		"If set, the Pod webhook fills in the initialResources of a WorkloadClass on the containers of the Pods it "+
+			"governs. Use --enable-initial-resources=false to turn off this Pod mutation without affecting placement.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -129,6 +145,12 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	coordinatedResources, err := utils.ParseCoordinatedResources(coordinatedHPAVPAResources)
+	if err != nil {
+		setupLog.Error(err, "Invalid --coordinated-hpa-vpa-resources")
+		os.Exit(1)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -197,6 +219,16 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
+	// The workload autoscaling controllers watch every Deployment and StatefulSet in the cluster, so their
+	// cached copies are trimmed down to the fields that the controllers read.
+	cacheByObject := controller.WorkloadCacheByObject()
+	// Only the cluster autoscaler status ConfigMap is read (for Spot capacity detection), so scope the
+	// ConfigMap informer to it rather than caching every ConfigMap in the cluster.
+	cacheByObject[&corev1.ConfigMap{}] = cache.ByObject{
+		Namespaces: map[string]cache.Config{controller.ClusterAutoscalerStatusNamespace: {}},
+		Field:      fields.OneTermEqualSelector("metadata.name", controller.ClusterAutoscalerStatusName),
+	}
+
 	restConfig := ctrl.GetConfigOrDie()
 	applyRestConfigRateLimits(restConfig, kubeAPIQPS, kubeAPIBurst)
 
@@ -207,16 +239,10 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "63ace8e3.gke.io",
-		// Only the cluster autoscaler status ConfigMap is read (for Spot capacity detection), so scope the
-		// ConfigMap informer to it rather than caching every ConfigMap in the cluster.
-		Cache: cache.Options{
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.ConfigMap{}: {
-					Namespaces: map[string]cache.Config{controller.ClusterAutoscalerStatusNamespace: {}},
-					Field:      fields.OneTermEqualSelector("metadata.name", controller.ClusterAutoscalerStatusName),
-				},
-			},
-		},
+		// VerticalPodAutoscalers are handled as unstructured objects. Read them from the cache, like typed
+		// objects, rather than from the API server on every reconcile.
+		Client: client.Options{Cache: &client.CacheOptions{Unstructured: true}},
+		Cache:  cache.Options{ByObject: cacheByObject},
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
@@ -240,12 +266,23 @@ func main() {
 	// multiple replicas, requests received by a non-leader replica would never be applied.
 	leaseTracker := utils.NewPendingLeaseTracker(utils.DefaultPendingLeaseBufferSize)
 
+	// Rightsizing needs the VerticalPodAutoscaler CRD. It is looked up once: watching a kind that the API
+	// server does not serve would keep the manager from starting.
+	vpaInstalled, err := controller.IsVPAInstalled(mgr.GetRESTMapper())
+	if err != nil {
+		setupLog.Error(err, "Failed to check whether the VerticalPodAutoscaler CRD is installed")
+		os.Exit(1)
+	}
+	setupLog.Info("Checked for the VerticalPodAutoscaler CRD", "installed", vpaInstalled)
+
 	if err := (&controller.WorkloadClassReconciler{
-		Client:       mgr.GetClient(),
-		APIReader:    mgr.GetAPIReader(),
-		Scheme:       mgr.GetScheme(),
-		Recorder:     mgr.GetEventRecorder("workloadclass-controller"),
-		LeaseTracker: leaseTracker,
+		Client:               mgr.GetClient(),
+		APIReader:            mgr.GetAPIReader(),
+		Scheme:               mgr.GetScheme(),
+		Recorder:             mgr.GetEventRecorder("workloadclass-controller"),
+		LeaseTracker:         leaseTracker,
+		VPAInstalled:         vpaInstalled,
+		CoordinatedResources: coordinatedResources,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "WorkloadClass")
 		os.Exit(1)
@@ -292,9 +329,28 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "gkespotplacement")
 		os.Exit(1)
 	}
+	if enableResourceManagement {
+		// Report the number of managed autoscalers on the metrics endpoint.
+		ctrlmetrics.Registry.MustRegister(wcmetrics.NewManagedAutoscalersCollector(mgr.GetClient(), vpaInstalled))
+
+		// One controller per kind of workload that resource management governs.
+		for _, kind := range []string{utils.DeploymentKind, utils.StatefulSetKind} {
+			if err := (&controller.WorkloadAutoscalingReconciler{
+				Client:               mgr.GetClient(),
+				Scheme:               mgr.GetScheme(),
+				Recorder:             mgr.GetEventRecorder("workloadautoscaling-controller"),
+				Kind:                 kind,
+				VPAInstalled:         vpaInstalled,
+				CoordinatedResources: coordinatedResources,
+			}).SetupWithManager(mgr); err != nil {
+				setupLog.Error(err, "Failed to create controller", "controller", "workloadautoscaling", "kind", kind)
+				os.Exit(1)
+			}
+		}
+	}
 	// nolint:goconst
 	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
-		if err := webhookv1.SetupPodWebhookWithManager(mgr); err != nil {
+		if err := webhookv1.SetupPodWebhookWithManager(mgr, enableInitialResources); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
 			os.Exit(1)
 		}
