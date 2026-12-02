@@ -47,6 +47,19 @@ const (
 	FallbackActionFallbackToOnDemand FallbackAction = "FallbackToOnDemand"
 )
 
+// DisruptionUnit defines the granularity at which WorkloadClass manages disruption budgets and readiness.
+// +kubebuilder:validation:Enum=Pod;Group
+type DisruptionUnit string
+
+const (
+	// DisruptionUnitPod manages disruption budgets independently per Pod (default).
+	DisruptionUnitPod DisruptionUnit = "Pod"
+
+	// DisruptionUnitGroup treats gang-scheduled worker Pods (e.g., JobSet, LeaderWorkerSet, Ray, Kueue)
+	// as an atomic disruption unit so single workers are not evicted piecemeal while the gang is protected.
+	DisruptionUnitGroup DisruptionUnit = "Group"
+)
+
 // DisruptionPolicy specifies the policy governing pod disruptions.
 // +kubebuilder:validation:XValidation:rule="!(has(self.maxUnavailable) && has(self.minAvailable))",message="maxUnavailable and minAvailable are mutually exclusive"
 // +kubebuilder:validation:XValidation:rule="!has(self.maxUnavailable) || (type(self.maxUnavailable) == int ? self.maxUnavailable >= 0 : self.maxUnavailable.matches('^(100|[1-9]?[0-9])%$'))",message="maxUnavailable must be a non-negative integer or a percentage string between 0% and 100%"
@@ -94,6 +107,9 @@ type DisruptionPolicy struct {
 	// Supported values are "AlwaysAllow" (default when open) and "IfHealthyBudget".
 	// When MaintenanceReadiness is NotReady (maxUnavailable: 0), Per-Pod PDBs always enforce
 	// "IfHealthyBudget" so unhealthy pods cannot bypass closed disruption windows.
+	// When the WorkloadClass is not protecting pods (its PDBs are opened due to guardrail violations,
+	// an invalid spec, no guardrails, or selector overlap without guardrails) or an authorized-subject
+	// lease is active, managed Per-Pod PDBs always force "AlwaysAllow" regardless of this setting.
 	// +optional
 	// +kubebuilder:validation:Enum=IfHealthyBudget;AlwaysAllow
 	UnhealthyPodEvictionPolicy *policyv1.UnhealthyPodEvictionPolicyType `json:"unhealthyPodEvictionPolicy,omitempty"`
@@ -130,6 +146,22 @@ type DisruptionPolicy struct {
 	// +kubebuilder:default=120
 	// +kubebuilder:validation:Minimum=0
 	DisruptionStuckThresholdSeconds *int32 `json:"disruptionStuckThresholdSeconds,omitempty"`
+
+	// DisruptionUnit controls whether disruption budgets are managed per Pod ("Pod", default) or per
+	// gang/group ("Group") for distributed workloads such as JobSet, LeaderWorkerSet, Ray, or Kueue jobs.
+	// Note: in Group mode, atomicity applies to the open/closed protection decision (maxUnavailable 0 vs "100%")
+	// evaluated for each gang as a unit; Kubernetes still admits individual Pod eviction calls once open.
+	// +optional
+	// +kubebuilder:default="Pod"
+	DisruptionUnit DisruptionUnit `json:"disruptionUnit,omitempty"`
+
+	// GroupLabelKey optionally specifies the Pod label key used to identify gang membership when
+	// disruptionUnit is "Group". When omitted, well-known gang labels are detected automatically
+	// (jobset.sigs.k8s.io/jobset-name, leaderworkerset.sigs.k8s.io/group-key or name+group-index,
+	// ray.io/cluster, kueue.x-k8s.io/pod-group-name, kueue.x-k8s.io/workload-name).
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	GroupLabelKey string `json:"groupLabelKey,omitempty"`
 }
 
 // DisruptionWindow defines a temporal window when disruptions are allowed.
@@ -274,6 +306,10 @@ const (
 	// to associate each PDB with a single Pod instance by UID.
 	PodUIDLabel = "workloads.gke.io/pod-uid"
 
+	// PodGroupLabel is the label set on governed gang Pods and their Group PodDisruptionBudget
+	// when DisruptionUnit is Group.
+	PodGroupLabel = "workloads.gke.io/pod-group"
+
 	// ConditionTypeValidated indicates if the WorkloadClass has been validated against Guardrails across all pillars.
 	ConditionTypeValidated = "Validated"
 
@@ -316,6 +352,25 @@ const (
 	ReasonFallbackActive = "FallbackActive"
 	// ReasonSpotTargetMet indicates that the workload meets its target SpotRatio with no active fallback deficit.
 	ReasonSpotTargetMet = "SpotTargetMet"
+
+	// ConditionTypeMatchedPods indicates whether the WorkloadClass currently matches at least one active Pod.
+	ConditionTypeMatchedPods = "MatchedPods"
+
+	// ReasonPodsMatched indicates that one or more active Pods are matched by this WorkloadClass.
+	ReasonPodsMatched = "PodsMatched"
+	// ReasonZeroMatchedPods indicates that no active Pods currently match this WorkloadClass.
+	ReasonZeroMatchedPods = "ZeroMatchedPods"
+	// ReasonInvalidPodSelector indicates that Pod matching could not be evaluated because podSelector is invalid.
+	ReasonInvalidPodSelector = "InvalidPodSelector"
+
+	// ConditionTypeShadowedByUserPDB indicates whether one or more Pods matched by this WorkloadClass
+	// are covered by user-created PodDisruptionBudgets, causing the WorkloadClass to yield PDB management.
+	ConditionTypeShadowedByUserPDB = "ShadowedByUserPDB"
+
+	// ReasonShadowedByUserPDB indicates that at least one matched Pod is shadowed by a user-created PDB.
+	ReasonShadowedByUserPDB = "ShadowedByUserPDB"
+	// ReasonNotShadowed indicates that no matched Pods are shadowed by user-created PDBs.
+	ReasonNotShadowed = "NotShadowed"
 )
 
 // WorkloadClassStatus defines the observed state of WorkloadClass.
