@@ -82,6 +82,26 @@ spec:
                   type: string
                 type: array
                 x-kubernetes-list-type: set
+              fallbackReservation:
+                description: |-
+                  FallbackReservation directs Pods falling back from Spot during a stockout to prefer a specific
+                  GCE reservation before spilling onto plain On-Demand capacity (Spot weight 100 > reservation
+                  weight 50 > On-Demand weight 0). Pods scheduled onto matching prepaid reservation nodes are not
+                  treated as On-Demand fallback and are skipped by Spot reversion so already-paid capacity is not disrupted.
+                properties:
+                  name:
+                    description: Name is the GCE reservation name (cloud.google.com/reservation-name).
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                  project:
+                    description: Project is the optional GCP project ID owning a shared
+                      GCE reservation (cloud.google.com/reservation-project).
+                    maxLength: 63
+                    type: string
+                required:
+                - name
+                type: object
               reversion:
                 default: {}
                 description: |-
@@ -379,6 +399,17 @@ spec:
                     format: int32
                     minimum: 0
                     type: integer
+                  disruptionUnit:
+                    default: Pod
+                    description: |-
+                      DisruptionUnit controls whether disruption budgets are managed per Pod ("Pod", default) or per
+                      gang/group ("Group") for distributed workloads such as JobSet, LeaderWorkerSet, Ray, or Kueue jobs.
+                      Note: in Group mode, atomicity applies to the open/closed protection decision (maxUnavailable 0 vs "100%")
+                      evaluated for each gang as a unit; Kubernetes still admits individual Pod eviction calls once open.
+                    enum:
+                    - Pod
+                    - Group
+                    type: string
                   emergencyOverride:
                     description: EmergencyOverride allows bypassing all constraints
                       immediately.
@@ -391,6 +422,14 @@ spec:
                     format: int32
                     minimum: 0
                     type: integer
+                  groupLabelKey:
+                    description: |-
+                      GroupLabelKey optionally specifies the Pod label key used to identify gang membership when
+                      disruptionUnit is "Group". When omitted, well-known gang labels are detected automatically
+                      (jobset.sigs.k8s.io/jobset-name, leaderworkerset.sigs.k8s.io/group-key or name+group-index,
+                      ray.io/cluster, kueue.x-k8s.io/pod-group-name, kueue.x-k8s.io/workload-name).
+                    maxLength: 253
+                    type: string
                   manageSafeToEvictAnnotation:
                     description: |-
                       ManageSafeToEvictAnnotation enables automatic lifecycle management of the
@@ -442,6 +481,9 @@ spec:
                       Supported values are "AlwaysAllow" (default when open) and "IfHealthyBudget".
                       When MaintenanceReadiness is NotReady (maxUnavailable: 0), Per-Pod PDBs always enforce
                       "IfHealthyBudget" so unhealthy pods cannot bypass closed disruption windows.
+                      When the WorkloadClass is not protecting pods (its PDBs are opened due to guardrail violations,
+                      an invalid spec, no guardrails, or selector overlap without guardrails) or an authorized-subject
+                      lease is active, managed Per-Pod PDBs always force "AlwaysAllow" regardless of this setting.
                     enum:
                     - IfHealthyBudget
                     - AlwaysAllow
@@ -1268,6 +1310,11 @@ spec:
         - --health-probe-bind-address=:8081
         command:
         - /manager
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
         image: ghcr.io/gke-labs/workload-class:latest
         livenessProbe:
           httpGet:
@@ -1385,6 +1432,34 @@ metadata:
     cert-manager.io/inject-ca-from: workload-class-system/workload-class-serving-cert
   name: workload-class-validating-webhook-configuration
 webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: workload-class-webhook-service
+      namespace: workload-class-system
+      path: /validate-policy-v1-poddisruptionbudget
+  failurePolicy: Ignore
+  name: vpoddisruptionbudget-v1.kb.io
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: NotIn
+      values:
+      - kube-system
+      - cert-manager
+      - workload-class-system
+  rules:
+  - apiGroups:
+    - policy
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - poddisruptionbudgets
+  sideEffects: None
 - admissionReviewVersions:
   - v1
   clientConfig:
