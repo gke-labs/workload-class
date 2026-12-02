@@ -28,11 +28,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -635,6 +637,75 @@ var _ = Describe("WorkloadClass Controller", func() {
 			Expect(pdb.Spec.UnhealthyPodEvictionPolicy).NotTo(BeNil())
 			Expect(*pdb.Spec.UnhealthyPodEvictionPolicy).To(Equal(policyv1.AlwaysAllow))
 			Expect(metav1.GetControllerOf(pdb).Name).To(Equal(workloadClassName))
+
+			By("Verifying MatchedPods=True and ShadowedByUserPDB=False conditions")
+			updatedWC := &workloadsv1.WorkloadClass{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updatedWC)).To(Succeed())
+			matchedCond := meta.FindStatusCondition(updatedWC.Status.Conditions, workloadsv1.ConditionTypeMatchedPods)
+			Expect(matchedCond).NotTo(BeNil())
+			Expect(matchedCond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(matchedCond.Reason).To(Equal(workloadsv1.ReasonPodsMatched))
+			shadowedCond := meta.FindStatusCondition(updatedWC.Status.Conditions, workloadsv1.ConditionTypeShadowedByUserPDB)
+			Expect(shadowedCond).NotTo(BeNil())
+			Expect(shadowedCond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(shadowedCond.Reason).To(Equal(workloadsv1.ReasonNotShadowed))
+		})
+
+		It("should report MatchedPods=False when selector matches zero active Pods", func() {
+			wc := &workloadsv1.WorkloadClass{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, wc)).To(Succeed())
+			wc.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "nonexistent"}}
+			Expect(k8sClient.Update(ctx, wc)).To(Succeed())
+
+			reconcileWC(typeNamespacedName)
+
+			updatedWC := &workloadsv1.WorkloadClass{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updatedWC)).To(Succeed())
+			matchedCond := meta.FindStatusCondition(updatedWC.Status.Conditions, workloadsv1.ConditionTypeMatchedPods)
+			Expect(matchedCond).NotTo(BeNil())
+			Expect(matchedCond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(matchedCond.Reason).To(Equal(workloadsv1.ReasonZeroMatchedPods))
+		})
+
+		It("should set ShadowedByUserPDB=True and emit a warning event when a user PDB covers a matched Pod", func() {
+			selectPod()
+
+			userPDB := &policyv1.PodDisruptionBudget{
+				ObjectMeta: metav1.ObjectMeta{Name: "custom-user-pdb", Namespace: defaultNamespace},
+				Spec: policyv1.PodDisruptionBudgetSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: podLabels},
+				},
+			}
+			Expect(k8sClient.Create(ctx, userPDB)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, userPDB)
+			})
+
+			reconcileWC(typeNamespacedName)
+
+			updatedWC := &workloadsv1.WorkloadClass{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updatedWC)).To(Succeed())
+			shadowedCond := meta.FindStatusCondition(updatedWC.Status.Conditions, workloadsv1.ConditionTypeShadowedByUserPDB)
+			Expect(shadowedCond).NotTo(BeNil())
+			Expect(shadowedCond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(shadowedCond.Reason).To(Equal(workloadsv1.ReasonShadowedByUserPDB))
+			Eventually(fakeRecorder.Events).Should(Receive(And(
+				ContainSubstring(workloadsv1.ReasonShadowedByUserPDB),
+				ContainSubstring("'custom-user-pdb'"),
+			)))
+
+			By("Reconciling a second time while still shadowed should not emit a duplicate event")
+			reconcileWC(typeNamespacedName)
+			Consistently(fakeRecorder.Events, "200ms", "50ms").ShouldNot(Receive(ContainSubstring(workloadsv1.ReasonShadowedByUserPDB)))
+
+			Expect(k8sClient.Delete(ctx, userPDB)).To(Succeed())
+			reconcileWC(typeNamespacedName)
+
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updatedWC)).To(Succeed())
+			shadowedCond = meta.FindStatusCondition(updatedWC.Status.Conditions, workloadsv1.ConditionTypeShadowedByUserPDB)
+			Expect(shadowedCond).NotTo(BeNil())
+			Expect(shadowedCond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(shadowedCond.Reason).To(Equal(workloadsv1.ReasonNotShadowed))
 		})
 
 		It("should enforce IfHealthyBudget when NotReady and honor configured UnhealthyPodEvictionPolicy when Ready", func() {
@@ -967,6 +1038,40 @@ var _ = Describe("WorkloadClass Controller", func() {
 			Expect(validatedCond.Status).To(Equal(metav1.ConditionTrue))
 			Expect(validatedCond.Reason).To(Equal(workloadsv1.ReasonValidationPassed))
 			Expect(validatedCond.Message).To(Equal("WorkloadClass adheres to all Guardrail constraints"))
+		})
+
+		It("should mark WorkloadClass Ready and open its Per-Pod PDB when a Guardrail enables cluster-wide EmergencyOverride", func() {
+			notToday := time.Now().AddDate(0, 0, 2).Weekday().String()
+			wc := &workloadsv1.WorkloadClass{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, wc)).To(Succeed())
+			wc.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: podLabels}
+			wc.Spec.DisruptionPolicy.AllowedDisruptionWindows = []workloadsv1.DisruptionWindow{
+				{Name: "NotToday", DaysOfWeek: []string{notToday}, TimeZone: "UTC", StartTime: "00:00", EndTime: "23:59"},
+			}
+			Expect(k8sClient.Update(ctx, wc)).To(Succeed())
+
+			reconcileWC(typeNamespacedName)
+			pdb := &policyv1.PodDisruptionBudget{}
+			Eventually(func() error { return k8sClient.Get(ctx, podPDBKey, pdb) }, "10s", "1s").Should(Succeed())
+			Expect(pdb.Spec.MaxUnavailable.IntVal).To(Equal(int32(0)))
+
+			By("Enabling cluster-wide EmergencyOverride on the WorkloadClassGuardrail")
+			guardrail := &workloadsv1.WorkloadClassGuardrail{}
+			Expect(k8sClient.Get(ctx, typeNamespacedNameGuardrail, guardrail)).To(Succeed())
+			guardrail.Spec.Constraints.Disruption.EmergencyOverride = true
+			Expect(k8sClient.Update(ctx, guardrail)).To(Succeed())
+
+			reconcileWC(typeNamespacedName)
+			updatedWC := &workloadsv1.WorkloadClass{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updatedWC)).To(Succeed())
+			Expect(updatedWC.Status.MaintenanceReadiness).To(Equal(workloadsv1.ReadinessReady))
+
+			Eventually(func() (string, error) {
+				if err := k8sClient.Get(ctx, podPDBKey, pdb); err != nil {
+					return "", err
+				}
+				return pdb.Spec.MaxUnavailable.StrVal, nil
+			}, "10s", "1s").Should(Equal("100%"))
 		})
 
 		It("should use cache in steady state and retry real envtest 409 conflicts on status and PDB via APIReader", func() {
@@ -2628,5 +2733,364 @@ func TestValidateCapacityStrategy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestObservabilityConditions(t *testing.T) {
+	cZero := matchedPodsCondition(2, podGovernanceSummary{})
+	if cZero.Status != metav1.ConditionFalse || cZero.Reason != workloadsv1.ReasonZeroMatchedPods {
+		t.Errorf("matchedPodsCondition(0) = (%v, %v), want (False, ZeroMatchedPods)", cZero.Status, cZero.Reason)
+	}
+	cOne := matchedPodsCondition(2, podGovernanceSummary{matchedCount: 1})
+	cFive := matchedPodsCondition(2, podGovernanceSummary{matchedCount: 5})
+	if cOne.Status != metav1.ConditionTrue || cOne.Reason != workloadsv1.ReasonPodsMatched || cOne.Message != cFive.Message {
+		t.Errorf("matchedPodsCondition not count-free: 1=%q 5=%q", cOne.Message, cFive.Message)
+	}
+	conds := []metav1.Condition{cOne}
+	if meta.SetStatusCondition(&conds, cFive) {
+		t.Errorf("expected no condition change when matched pod count changed from 1 to 5")
+	}
+
+	sNone := shadowedByUserPDBCondition(2, podGovernanceSummary{})
+	if sNone.Status != metav1.ConditionFalse || sNone.Reason != workloadsv1.ReasonNotShadowed {
+		t.Errorf("shadowedByUserPDBCondition(0) = (%v, %v), want (False, NotShadowed)", sNone.Status, sNone.Reason)
+	}
+	sOne := shadowedByUserPDBCondition(2, podGovernanceSummary{shadowedCount: 1, shadowingPDBs: []string{"pdb-1"}})
+	sMany := shadowedByUserPDBCondition(2, podGovernanceSummary{shadowedCount: 4, shadowingPDBs: []string{"pdb-1", "pdb-2"}})
+	if sOne.Status != metav1.ConditionTrue || sOne.Reason != workloadsv1.ReasonShadowedByUserPDB || sOne.Message != sMany.Message {
+		t.Errorf("shadowedByUserPDBCondition not count/list-free: 1=%q many=%q", sOne.Message, sMany.Message)
+	}
+	if msg := shadowedByUserPDBEventMessage(4, []string{"p1", "p2", "p3", "p4", "p5", "p6", "p7"}); !strings.Contains(msg, "and 2 more") {
+		t.Errorf("shadowedByUserPDBEventMessage() = %q, want 'and 2 more'", msg)
+	}
+
+	cBad := matchedPodsCondition(2, podGovernanceSummary{invalidSelector: true})
+	sBad := shadowedByUserPDBCondition(2, podGovernanceSummary{invalidSelector: true})
+	if cBad.Status != metav1.ConditionUnknown || cBad.Reason != workloadsv1.ReasonInvalidPodSelector ||
+		sBad.Status != metav1.ConditionUnknown || sBad.Reason != workloadsv1.ReasonInvalidPodSelector {
+		t.Errorf("invalid selector conditions = (%v/%v, %v/%v), want Unknown/InvalidPodSelector", cBad.Status, cBad.Reason, sBad.Status, sBad.Reason)
+	}
+}
+
+func TestObservabilityConflictRetryAndEnforcedAndInvalidSelector(t *testing.T) {
+	scheme := newTestScheme(t)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+	pod := newTestPod("web-0", map[string]string{"app": "web"})
+	wc := &workloadsv1.WorkloadClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-wc", Namespace: "default", Generation: 1},
+		Spec:       workloadsv1.WorkloadClassSpec{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}},
+	}
+	userPDB := &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Name: "user-pdb", Namespace: "default"},
+		Spec:       policyv1.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}},
+	}
+
+	var failOnce = true
+	rec := events.NewFakeRecorder(10)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&workloadsv1.WorkloadClass{}).
+		WithObjects(ns, pod, wc, userPDB).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if failOnce && sub == "status" {
+					failOnce = false
+					return errors.NewConflict(schema.GroupResource{Group: "workloads.gke.io", Resource: "workloadclasses"}, obj.GetName(), nil)
+				}
+				return cl.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &WorkloadClassReconciler{Client: c, Scheme: scheme, Recorder: rec}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "web-wc", Namespace: "default"}}
+
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("first Reconcile err = %v, want internal retry on single 409 conflict to succeed", err)
+	}
+	if failOnce {
+		t.Fatal("expected injected 409 conflict to be exercised")
+	}
+	if len(rec.Events) != 1 || !strings.Contains(<-rec.Events, "'user-pdb'") {
+		t.Fatalf("expected 1 ShadowedByUserPDB warning event after 409 retry")
+	}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("repeat Reconcile err = %v", err)
+	}
+	if len(rec.Events) != 0 {
+		t.Fatalf("expected 0 duplicate events on repeat reconcile, got %d", len(rec.Events))
+	}
+
+	// Non-enforced WorkloadClass reports MatchedPods=False when namespace pins another class.
+	enforcedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "enforced", Labels: map[string]string{workloadsv1.EnforcedClassLabel: "primary"},
+	}}
+	primary := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "primary", Namespace: "enforced"}}
+	other := &workloadsv1.WorkloadClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "enforced"},
+		Spec:       workloadsv1.WorkloadClassSpec{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}},
+	}
+	epod := newTestPod("web-1", map[string]string{"app": "web"})
+	epod.Namespace = "enforced"
+	ec := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&workloadsv1.WorkloadClass{}).
+		WithObjects(enforcedNS, primary, other, epod).Build()
+	er := &WorkloadClassReconciler{Client: ec, Scheme: scheme}
+	for _, name := range []string{"primary", "other"} {
+		if _, err := er.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: "enforced"}}); err != nil {
+			t.Fatalf("Reconcile(%s) err = %v", name, err)
+		}
+	}
+	gotPrimary, gotOther := &workloadsv1.WorkloadClass{}, &workloadsv1.WorkloadClass{}
+	_ = ec.Get(t.Context(), types.NamespacedName{Name: "primary", Namespace: "enforced"}, gotPrimary)
+	_ = ec.Get(t.Context(), types.NamespacedName{Name: "other", Namespace: "enforced"}, gotOther)
+	if !meta.IsStatusConditionTrue(gotPrimary.Status.Conditions, workloadsv1.ConditionTypeMatchedPods) {
+		t.Errorf("enforced class MatchedPods want True, got %v", meta.FindStatusCondition(gotPrimary.Status.Conditions, workloadsv1.ConditionTypeMatchedPods))
+	}
+	if !meta.IsStatusConditionFalse(gotOther.Status.Conditions, workloadsv1.ConditionTypeMatchedPods) {
+		t.Errorf("non-enforced class MatchedPods want False, got %v", meta.FindStatusCondition(gotOther.Status.Conditions, workloadsv1.ConditionTypeMatchedPods))
+	}
+
+	// Unparsable PodSelector sets Validated=False (ValidationFailed) with and without guardrails.
+	badWC := &workloadsv1.WorkloadClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad", Namespace: "default"},
+		Spec: workloadsv1.WorkloadClassSpec{
+			PodSelector: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "app", Operator: "BadOp"}},
+			},
+		},
+	}
+	for _, guardrails := range []*workloadsv1.WorkloadClassGuardrailList{{}, {Items: []workloadsv1.WorkloadClassGuardrail{{}}}} {
+		cond := validatedCondition(t.Context(), badWC, guardrails, nil)
+		if cond.Reason != workloadsv1.ReasonValidationFailed || protectsPods(cond.Reason, len(guardrails.Items) > 0) {
+			t.Errorf("validatedCondition(invalid selector, guardrails=%d) = %v, want non-protecting ValidationFailed", len(guardrails.Items), cond)
+		}
+	}
+	if sum, err := r.classifyClassPods(t.Context(), badWC, nil, []workloadsv1.WorkloadClass{*badWC}, nil); err != nil || !sum.invalidSelector {
+		t.Errorf("classifyClassPods(invalid selector) = (%+v, %v), want invalidSelector=true", sum, err)
+	}
+}
+
+func TestDeriveLastDisruptionTime(t *testing.T) {
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	delTime := metav1.NewTime(base.Add(48 * time.Hour))
+
+	makePod := func(name string, created time.Time, phase corev1.PodPhase, terminating bool) corev1.Pod {
+		p := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", CreationTimestamp: metav1.NewTime(created)},
+			Status:     corev1.PodStatus{Phase: phase},
+		}
+		if terminating {
+			p.DeletionTimestamp = &delTime
+		}
+		return p
+	}
+
+	wcWith := func(created time.Time, last *time.Time) *workloadsv1.WorkloadClass {
+		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: "default", CreationTimestamp: metav1.NewTime(created)}}
+		if last != nil {
+			t := metav1.NewTime(*last)
+			wc.Status.LastDisruptionTime = &t
+		}
+		return wc
+	}
+
+	day2 := base.Add(48 * time.Hour)
+	day3 := base.Add(72 * time.Hour)
+	day4 := base.Add(96 * time.Hour)
+
+	tests := []struct {
+		name     string
+		wc       *workloadsv1.WorkloadClass
+		pods     []corev1.Pod
+		wantOK   bool
+		wantTime time.Time
+	}{
+		{name: "nil_wc", wc: nil, wantOK: false},
+		{name: "no_pods", wc: wcWith(base, nil), wantOK: false},
+		{
+			name:   "only_terminating_and_terminal_pods",
+			wc:     wcWith(base, nil),
+			pods:   []corev1.Pod{makePod("term", day2, corev1.PodRunning, true), makePod("done", day2, corev1.PodSucceeded, false), makePod("fail", day2, corev1.PodFailed, false)},
+			wantOK: false,
+		},
+		{
+			name:   "partial_replacement_keeps_baseline_when_one_old_pod_remains",
+			wc:     wcWith(base, nil),
+			pods:   []corev1.Pod{makePod("old", base, corev1.PodRunning, false), makePod("new", day3, corev1.PodRunning, false)},
+			wantOK: false,
+		},
+		{
+			name:     "all_active_pods_newer_advances_to_oldest_active_pod",
+			wc:       wcWith(base, nil),
+			pods:     []corev1.Pod{makePod("old-terminating", base, corev1.PodRunning, true), makePod("new-1", day3.Add(500*time.Millisecond), corev1.PodRunning, false), makePod("new-2", day4, corev1.PodRunning, false)},
+			wantOK:   true,
+			wantTime: day3,
+		},
+		{
+			name:   "subsecond_difference_does_not_churn",
+			wc:     wcWith(base, &day3),
+			pods:   []corev1.Pod{makePod("same-sec", day3.Add(900*time.Millisecond), corev1.PodRunning, false)},
+			wantOK: false,
+		},
+		{
+			name:   "adopting_older_existing_pods_never_moves_backwards",
+			wc:     wcWith(day3, nil),
+			pods:   []corev1.Pod{makePod("preexisting", base, corev1.PodRunning, false)},
+			wantOK: false,
+		},
+		{
+			name:     "advances_beyond_prior_last_disruption_time",
+			wc:       wcWith(base, &day2),
+			pods:     []corev1.Pod{makePod("rolled-1", day3, corev1.PodRunning, false), makePod("rolled-2", day4, corev1.PodRunning, false)},
+			wantOK:   true,
+			wantTime: day3,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := deriveLastDisruptionTime(tc.wc, tc.pods)
+			if ok != tc.wantOK {
+				t.Fatalf("deriveLastDisruptionTime() ok = %v, want %v (got=%v)", ok, tc.wantOK, got)
+			}
+			if ok && !got.Time.Equal(tc.wantTime) {
+				t.Errorf("deriveLastDisruptionTime() = %v, want %v", got.Time, tc.wantTime)
+			}
+		})
+	}
+}
+
+func TestReconcile_OverdueResetsOnlyAfterAllGovernedPodsReplaced(t *testing.T) {
+	sc := newTestScheme(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	tenDaysAgo := now.AddDate(0, 0, -10)
+	notToday := now.AddDate(0, 0, 2).Weekday().String()
+	appLabels := map[string]string{"app": "drain-demo"}
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+	guardrail := &workloadsv1.WorkloadClassGuardrail{
+		ObjectMeta: metav1.ObjectMeta{Name: "default"},
+		Spec: workloadsv1.WorkloadClassGuardrailSpec{
+			Constraints: workloadsv1.Constraints{Disruption: workloadsv1.Disruption{MaxAllowedWindows: 2, MaxNonDisruptionDurationDays: 30}},
+		},
+	}
+	wc := &workloadsv1.WorkloadClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: "default", UID: types.UID("wc-uid"), CreationTimestamp: metav1.NewTime(tenDaysAgo)},
+		Spec: workloadsv1.WorkloadClassSpec{
+			PodSelector: &metav1.LabelSelector{MatchLabels: appLabels},
+			DisruptionPolicy: workloadsv1.DisruptionPolicy{
+				MaxNonDisruptionDurationDays: 7,
+				AllowedDisruptionWindows:     []workloadsv1.DisruptionWindow{{Name: "other-day", DaysOfWeek: []string{notToday}, StartTime: "00:00", EndTime: "23:59", TimeZone: "UTC"}},
+			},
+		},
+	}
+	pod := func(name string, created time.Time) *corev1.Pod {
+		p := newTestPod(name, appLabels)
+		p.CreationTimestamp = metav1.NewTime(created)
+		p.Status.Phase = corev1.PodRunning
+		return p
+	}
+	p1, p2 := pod("p1", tenDaysAgo), pod("p2", tenDaysAgo)
+	fc := fake.NewClientBuilder().WithScheme(sc).WithStatusSubresource(&workloadsv1.WorkloadClass{}).WithObjects(ns, guardrail, wc, p1, p2).Build()
+	r := &WorkloadClassReconciler{Client: fc, Scheme: sc, Recorder: events.NewFakeRecorder(10)}
+	wcKey := types.NamespacedName{Namespace: "default", Name: "wc"}
+
+	reconcileOnce := func() *workloadsv1.WorkloadClass {
+		t.Helper()
+		if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: wcKey}); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		got := &workloadsv1.WorkloadClass{}
+		if err := fc.Get(t.Context(), wcKey, got); err != nil {
+			t.Fatalf("Get(wc) error = %v", err)
+		}
+		return got
+	}
+	assertPDB := func(podName, wantMaxUnavailable string) {
+		t.Helper()
+		pdb := &policyv1.PodDisruptionBudget{}
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: utils.PDBName(podName)}, pdb); err != nil {
+			t.Fatalf("Get(pdb %s) error = %v", podName, err)
+		}
+		if got := pdb.Spec.MaxUnavailable.String(); got != wantMaxUnavailable {
+			t.Errorf("PDB for %s maxUnavailable = %q, want %q", podName, got, wantMaxUnavailable)
+		}
+	}
+
+	// 1. Both pods are 10d old (> 7d limit): class is Overdue and both PDBs are open (100%).
+	got := reconcileOnce()
+	if got.Status.MaintenanceReadiness != workloadsv1.ReadinessOverdue || got.Status.LastDisruptionTime != nil {
+		t.Fatalf("step 1: readiness=%q lastDisruption=%v, want Overdue and nil", got.Status.MaintenanceReadiness, got.Status.LastDisruptionTime)
+	}
+	assertPDB("p1", "100%")
+	assertPDB("p2", "100%")
+
+	// 2. Evict/replace p1 only: p2 is still 10d old, so Overdue must remain active and p2's PDB stays open.
+	firstReplacement := now.Add(-time.Minute)
+	if err := fc.Delete(t.Context(), p1); err != nil {
+		t.Fatalf("Delete(p1) error = %v", err)
+	}
+	if err := fc.Create(t.Context(), pod("p1-new", firstReplacement)); err != nil {
+		t.Fatalf("Create(p1-new) error = %v", err)
+	}
+	got = reconcileOnce()
+	if got.Status.MaintenanceReadiness != workloadsv1.ReadinessOverdue || got.Status.LastDisruptionTime != nil {
+		t.Fatalf("step 2 (partial drain): readiness=%q lastDisruption=%v, want Overdue and nil", got.Status.MaintenanceReadiness, got.Status.LastDisruptionTime)
+	}
+	assertPDB("p2", "100%")
+	assertPDB("p1-new", "100%")
+
+	// 3. Evict/replace p2: all active governed pods are now newer than baseline, so LastDisruptionTime
+	// advances to the oldest replacement (p1-new), Overdue resets to NotReady, and both PDBs close.
+	if err := fc.Delete(t.Context(), p2); err != nil {
+		t.Fatalf("Delete(p2) error = %v", err)
+	}
+	if err := fc.Create(t.Context(), pod("p2-new", now)); err != nil {
+		t.Fatalf("Create(p2-new) error = %v", err)
+	}
+	got = reconcileOnce()
+	if got.Status.MaintenanceReadiness != workloadsv1.ReadinessNotReady {
+		t.Errorf("step 3 (drain complete): readiness = %q, want NotReady", got.Status.MaintenanceReadiness)
+	}
+	if got.Status.LastDisruptionTime == nil || !got.Status.LastDisruptionTime.Time.Equal(firstReplacement) {
+		t.Errorf("step 3: lastDisruptionTime = %v, want %v", got.Status.LastDisruptionTime, firstReplacement)
+	}
+	assertPDB("p1-new", "0")
+	assertPDB("p2-new", "0")
+}
+
+func TestApplyMonotonicLastDisruptionTime(t *testing.T) {
+	t1 := metav1.NewTime(time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC))
+	t2 := metav1.NewTime(time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC))
+
+	wc := &workloadsv1.WorkloadClass{}
+	if applyMonotonicLastDisruptionTime(wc, nil) {
+		t.Fatalf("expected false for nil next")
+	}
+	if !applyMonotonicLastDisruptionTime(wc, &t1) || !wc.Status.LastDisruptionTime.Equal(&t1) {
+		t.Fatalf("expected initial assignment to %v, got %v", t1, wc.Status.LastDisruptionTime)
+	}
+	if applyMonotonicLastDisruptionTime(wc, &t1) {
+		t.Fatalf("expected false when next equals existing timestamp")
+	}
+	t2WithSubsec := metav1.NewTime(t2.Add(500 * time.Millisecond))
+	wc.Status.LastDisruptionTime = &t2WithSubsec
+	if applyMonotonicLastDisruptionTime(wc, &t1) || applyMonotonicLastDisruptionTime(wc, &t2) {
+		t.Fatalf("expected false when next is not strictly after truncated existing timestamp")
+	}
+	t3 := metav1.NewTime(t2.Add(time.Second))
+	if !applyMonotonicLastDisruptionTime(wc, &t3) || !wc.Status.LastDisruptionTime.Equal(&t3) {
+		t.Fatalf("expected advance to %v, got %v", t3, wc.Status.LastDisruptionTime)
+	}
+}
+
+func TestValidateSpec_ExcludedSystemNamespaces(t *testing.T) {
+	for _, ns := range []string{"kube-system", "cert-manager", "workload-class-system"} {
+		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+		if got := validateSpec(wc); len(got) == 0 {
+			t.Errorf("validateSpec(namespace=%q) returned no violation, want excluded-namespace violation", ns)
+		}
+	}
+	for _, ns := range []string{"", "default", "sample"} {
+		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+		if got := validateSpec(wc); len(got) != 0 {
+			t.Errorf("validateSpec(namespace=%q) = %v, want no violation", ns, got)
+		}
 	}
 }

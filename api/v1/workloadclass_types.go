@@ -107,6 +107,9 @@ type DisruptionPolicy struct {
 	// Supported values are "AlwaysAllow" (default when open) and "IfHealthyBudget".
 	// When MaintenanceReadiness is NotReady (maxUnavailable: 0), Per-Pod PDBs always enforce
 	// "IfHealthyBudget" so unhealthy pods cannot bypass closed disruption windows.
+	// When the WorkloadClass is not protecting pods (its PDBs are opened due to guardrail violations,
+	// an invalid spec, no guardrails, or selector overlap without guardrails) or an authorized-subject
+	// lease is active, managed Per-Pod PDBs always force "AlwaysAllow" regardless of this setting.
 	// +optional
 	// +kubebuilder:validation:Enum=IfHealthyBudget;AlwaysAllow
 	UnhealthyPodEvictionPolicy *policyv1.UnhealthyPodEvictionPolicyType `json:"unhealthyPodEvictionPolicy,omitempty"`
@@ -349,6 +352,25 @@ const (
 	ReasonFallbackActive = "FallbackActive"
 	// ReasonSpotTargetMet indicates that the workload meets its target SpotRatio with no active fallback deficit.
 	ReasonSpotTargetMet = "SpotTargetMet"
+
+	// ConditionTypeMatchedPods indicates whether the WorkloadClass currently matches at least one active Pod.
+	ConditionTypeMatchedPods = "MatchedPods"
+
+	// ReasonPodsMatched indicates that one or more active Pods are matched by this WorkloadClass.
+	ReasonPodsMatched = "PodsMatched"
+	// ReasonZeroMatchedPods indicates that no active Pods currently match this WorkloadClass.
+	ReasonZeroMatchedPods = "ZeroMatchedPods"
+	// ReasonInvalidPodSelector indicates that Pod matching could not be evaluated because podSelector is invalid.
+	ReasonInvalidPodSelector = "InvalidPodSelector"
+
+	// ConditionTypeShadowedByUserPDB indicates whether one or more Pods matched by this WorkloadClass
+	// are covered by user-created PodDisruptionBudgets, causing the WorkloadClass to yield PDB management.
+	ConditionTypeShadowedByUserPDB = "ShadowedByUserPDB"
+
+	// ReasonShadowedByUserPDB indicates that at least one matched Pod is shadowed by a user-created PDB.
+	ReasonShadowedByUserPDB = "ShadowedByUserPDB"
+	// ReasonNotShadowed indicates that no matched Pods are shadowed by user-created PDBs.
+	ReasonNotShadowed = "NotShadowed"
 )
 
 // WorkloadClassStatus defines the observed state of WorkloadClass.
