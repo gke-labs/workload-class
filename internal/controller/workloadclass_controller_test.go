@@ -3081,16 +3081,43 @@ func TestApplyMonotonicLastDisruptionTime(t *testing.T) {
 }
 
 func TestValidateSpec_ExcludedSystemNamespaces(t *testing.T) {
-	for _, ns := range []string{"kube-system", "cert-manager", "workload-class-system"} {
-		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+	t.Run("default_manager_namespace_when_env_unset", func(t *testing.T) {
+		t.Setenv(podNamespaceEnvVar, "")
+		for _, ns := range []string{"kube-system", "cert-manager", "workload-class-system"} {
+			wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+			if got := validateSpec(wc); len(got) == 0 {
+				t.Errorf("validateSpec(namespace=%q) returned no violation, want excluded-namespace violation", ns)
+			}
+		}
+		for _, ns := range []string{"", "default", "sample", "custom-release-ns"} {
+			wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+			if got := validateSpec(wc); len(got) != 0 {
+				t.Errorf("validateSpec(namespace=%q) = %v, want no violation", ns, got)
+			}
+		}
+	})
+
+	t.Run("custom_manager_namespace_from_POD_NAMESPACE", func(t *testing.T) {
+		t.Setenv(podNamespaceEnvVar, "custom-release-ns")
+		for _, ns := range []string{"kube-system", "cert-manager", "custom-release-ns"} {
+			wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+			if got := validateSpec(wc); len(got) == 0 {
+				t.Errorf("validateSpec(namespace=%q) returned no violation, want excluded-namespace violation", ns)
+			}
+		}
+		for _, ns := range []string{"", "default", "workload-class-system"} {
+			wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+			if got := validateSpec(wc); len(got) != 0 {
+				t.Errorf("validateSpec(namespace=%q) = %v, want no violation", ns, got)
+			}
+		}
+	})
+
+	t.Run("whitespace_POD_NAMESPACE_falls_back_to_default", func(t *testing.T) {
+		t.Setenv(podNamespaceEnvVar, "   ")
+		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: "workload-class-system"}}
 		if got := validateSpec(wc); len(got) == 0 {
-			t.Errorf("validateSpec(namespace=%q) returned no violation, want excluded-namespace violation", ns)
+			t.Errorf("validateSpec(namespace=%q) returned no violation, want default fallback exclusion", wc.Namespace)
 		}
-	}
-	for _, ns := range []string{"", "default", "sample"} {
-		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
-		if got := validateSpec(wc); len(got) != 0 {
-			t.Errorf("validateSpec(namespace=%q) = %v, want no violation", ns, got)
-		}
-	}
+	})
 }

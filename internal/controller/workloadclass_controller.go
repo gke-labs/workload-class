@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -1178,11 +1179,25 @@ func truncateMessage(msg string, maxLen int) string {
 	return msg[:cut] + ellipsis
 }
 
+const (
+	podNamespaceEnvVar      = "POD_NAMESPACE"
+	defaultManagerNamespace = "workload-class-system"
+)
+
+// excludedManagerNamespace returns the controller manager's own namespace from POD_NAMESPACE
+// (populated via the Kubernetes downward API), falling back to workload-class-system when unset.
+func excludedManagerNamespace() string {
+	if ns := strings.TrimSpace(os.Getenv(podNamespaceEnvVar)); ns != "" {
+		return ns
+	}
+	return defaultManagerNamespace
+}
+
 // isExcludedSystemNamespace reports whether ns is excluded from the disruption validating webhook's
 // namespaceSelector so evicting control-plane pods cannot deadlock node drains.
 func isExcludedSystemNamespace(ns string) bool {
 	switch ns {
-	case "kube-system", "cert-manager", "workload-class-system":
+	case "kube-system", "cert-manager", excludedManagerNamespace():
 		return true
 	default:
 		return false
