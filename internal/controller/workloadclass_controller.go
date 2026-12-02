@@ -115,10 +115,35 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	baseValidationCond := validatedCondition(ctx, wc, guardrails, overlapping)
 	disruptionCond := disruptionValidatedCondition(wc, guardrails, overlapping)
 
-	// 2. Calculate Readiness
-	readiness, nextReconcile, err := r.calculateReadiness(ctx, wc)
+	// 1.2 Advance status.lastDisruptionTime monotonically from the oldest active governed Pod's
+	// CreationTimestamp before calculating readiness. Requiring every active governed Pod to be
+	// newer than the current baseline prevents a single-Pod eviction during an Overdue drain or
+	// upgrade from resetting Overdue and closing the remaining Pods' Per-Pod PDBs.
+	nextLastDisruption, err := r.nextLastDisruptionTime(ctx, wc, &disruptionCond)
 	if err != nil {
-		log.Error(err, "Failed to calculate readiness")
+		log.Error(err, "Failed to list governed Pods for LastDisruptionTime calculation")
+		return ctrl.Result{}, err
+	}
+
+	// 2. Calculate Readiness (cluster-wide guardrail EmergencyOverride immediately opens maintenance readiness)
+	var (
+		readiness     workloadsv1.MaintenanceReadiness
+		nextReconcile time.Duration
+	)
+	if utils.HasGuardrailEmergencyOverride(guardrails.Items) {
+		readiness = workloadsv1.ReadinessReady
+	} else {
+		readiness, nextReconcile, err = r.calculateReadiness(ctx, wc)
+		if err != nil {
+			log.Error(err, "Failed to calculate readiness")
+			return ctrl.Result{}, err
+		}
+	}
+
+	// 2.5 Compute Pod governance observability (MatchedPods and ShadowedByUserPDB) before updating status.
+	// Defer PDB list failures to Step 4 so they do not block Step 5 safe-to-evict restoration.
+	snap, err := r.snapshotPodGovernance(ctx, wc)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -126,8 +151,10 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// (e.g., PlacementPluginAttached, InFallback) are preserved rather than clobbered or failing with 409.
 	// If the spec generation changed concurrently, skip writing stale status and let the spec-change event requeue.
 	staleGeneration := false
+	becameShadowed := false
 	expectedGeneration := wc.Generation
 	if err := utils.UpdateWorkloadClassStatus(ctx, r.Client, r.APIReader, wc, func(latest *workloadsv1.WorkloadClass) bool {
+		becameShadowed = false
 		if latest.Generation != expectedGeneration {
 			staleGeneration = true
 			return false
@@ -148,6 +175,10 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			changed = meta.RemoveStatusCondition(&latest.Status.Conditions, workloadsv1.ConditionTypePlacementValidated) || changed
 		}
 		changed = meta.SetStatusCondition(&latest.Status.Conditions, cond) || changed
+		obsChanged, shadowed := applyObservabilityConditions(latest, snap)
+		changed = obsChanged || changed
+		becameShadowed = shadowed
+		changed = applyMonotonicLastDisruptionTime(latest, nextLastDisruption) || changed
 		if latest.Status.MaintenanceReadiness != readiness {
 			latest.Status.MaintenanceReadiness = readiness
 			log.Info(fmt.Sprintf("Workload is now %s for maintenance", readiness))
@@ -161,23 +192,13 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		log.V(1).Info("WorkloadClass spec generation changed concurrently, skipping stale status update", "generation", expectedGeneration)
 		return ctrl.Result{}, nil
 	}
+	r.recordShadowedWarning(wc, snap, becameShadowed)
 
 	// 4. Reconcile the Per-Pod PDBs, applying any leases requested by the disruption webhook.
 	// Leases are drained only now, so earlier failures (e.g., status update conflicts) do not discard them.
 	// Per-Pod PDB protection is gated on DisruptionValidated so placement/plugin errors never drop it.
 	pendingLeases := r.LeaseTracker.Drain(req.NamespacedName)
-	leaseRequeue, pdbErr := r.reconcilePDBs(ctx, wc, disruptionCond, hasGuardrails, pendingLeases)
-	if pdbErr != nil && r.Recorder != nil {
-		r.Recorder.Eventf(
-			wc,
-			nil,
-			corev1.EventTypeWarning,
-			"ReconcilePDBFailed",
-			"Reconciling PodDisruptionBudget",
-			"Failed to reconcile PDB: %s",
-			pdbErr.Error(),
-		)
-	}
+	leaseRequeue, pdbErr := r.reconcilePDBsFromSnapshot(ctx, wc, disruptionCond, hasGuardrails, pendingLeases, snap)
 
 	// 5. Manage Cluster Autoscaler safe-to-evict annotations on governed Pods independently of PDB
 	// reconciliation errors so a failing PDB cannot block restoring safe-to-evict="false".
@@ -208,21 +229,111 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 //     are left for that WorkloadClass to adopt.
 //
 // It returns the time until the earliest active lease expires, or 0 if there are none.
-func (r *WorkloadClassReconciler) reconcilePDBs(ctx context.Context, wc *workloadsv1.WorkloadClass, condition metav1.Condition, hasGuardrails bool, pendingLeases []utils.PendingLease) (time.Duration, error) {
-	log := logf.FromContext(ctx)
+type podGovernanceSummary struct {
+	invalidSelector bool
+	matchedCount    int
+	shadowedCount   int
+	shadowingPDBs   []string
+	governed        []*corev1.Pod
+}
 
-	if !wc.DeletionTimestamp.IsZero() {
-		// Owned PDBs are garbage collected through their owner references.
-		log.Info("WorkloadClass is being deleted, skipping PDB reconciliation")
-		return 0, nil
+type podGovernanceSnapshot struct {
+	owned, userPDBs []policyv1.PodDisruptionBudget
+	enforcedWC      *workloadsv1.WorkloadClass
+	wcs             []workloadsv1.WorkloadClass
+	summary         podGovernanceSummary
+	hasSummary      bool
+	pdbListErr      error
+	matchedCond     metav1.Condition
+	shadowedCond    metav1.Condition
+}
+
+func (r *WorkloadClassReconciler) recordShadowedWarning(wc *workloadsv1.WorkloadClass, snap podGovernanceSnapshot, becameShadowed bool) {
+	if r.Recorder == nil || !becameShadowed {
+		return
 	}
+	r.Recorder.Eventf(
+		wc,
+		nil,
+		corev1.EventTypeWarning,
+		workloadsv1.ReasonShadowedByUserPDB,
+		"Reconciling PodDisruptionBudget",
+		"%s",
+		shadowedByUserPDBEventMessage(snap.summary.shadowedCount, snap.summary.shadowingPDBs),
+	)
+}
 
+func (r *WorkloadClassReconciler) reconcilePDBsFromSnapshot(ctx context.Context, wc *workloadsv1.WorkloadClass, disruptionCond metav1.Condition, hasGuardrails bool, pendingLeases []utils.PendingLease, snap podGovernanceSnapshot) (time.Duration, error) {
+	var (
+		leaseRequeue time.Duration
+		pdbErr       error
+	)
+	if snap.pdbListErr != nil {
+		r.reenqueueLeases(wc, pendingLeases...)
+		pdbErr = snap.pdbListErr
+	} else {
+		leaseRequeue, pdbErr = r.reconcilePDBsWithSnapshot(ctx, wc, disruptionCond, hasGuardrails, pendingLeases, snap.owned, snap.userPDBs, snap.enforcedWC, snap.wcs, snap.summary.governed)
+	}
+	if pdbErr != nil && r.Recorder != nil {
+		r.Recorder.Eventf(
+			wc,
+			nil,
+			corev1.EventTypeWarning,
+			"ReconcilePDBFailed",
+			"Reconciling PodDisruptionBudget",
+			"Failed to reconcile PDB: %s",
+			pdbErr.Error(),
+		)
+	}
+	return leaseRequeue, pdbErr
+}
+
+func applyObservabilityConditions(latest *workloadsv1.WorkloadClass, snap podGovernanceSnapshot) (changed, becameShadowed bool) {
+	if !snap.hasSummary {
+		return false, false
+	}
+	wasShadowed := meta.IsStatusConditionTrue(latest.Status.Conditions, workloadsv1.ConditionTypeShadowedByUserPDB)
+	changed = meta.SetStatusCondition(&latest.Status.Conditions, snap.matchedCond) || changed
+	changed = meta.SetStatusCondition(&latest.Status.Conditions, snap.shadowedCond) || changed
+	becameShadowed = !wasShadowed && snap.shadowedCond.Status == metav1.ConditionTrue
+	return changed, becameShadowed
+}
+
+func (r *WorkloadClassReconciler) snapshotPodGovernance(ctx context.Context, wc *workloadsv1.WorkloadClass) (podGovernanceSnapshot, error) {
+	var snap podGovernanceSnapshot
+	if !wc.DeletionTimestamp.IsZero() {
+		return snap, nil
+	}
+	snap.owned, snap.userPDBs, snap.pdbListErr = r.listNamespacePDBs(ctx, wc)
+	if snap.pdbListErr != nil {
+		logf.FromContext(ctx).Error(snap.pdbListErr, "Failed to list PodDisruptionBudgets")
+		return snap, nil
+	}
+	var err error
+	snap.enforcedWC, err = utils.NamespaceEnforcedWorkloadClass(ctx, r.Client, wc.Namespace)
+	if err != nil {
+		return snap, err
+	}
+	wcList := &workloadsv1.WorkloadClassList{}
+	if err := r.List(ctx, wcList, client.InNamespace(wc.Namespace)); err != nil {
+		return snap, fmt.Errorf("failed to list WorkloadClasses: %w", err)
+	}
+	snap.wcs = wcList.Items
+	snap.summary, err = r.classifyClassPods(ctx, wc, snap.enforcedWC, snap.wcs, snap.userPDBs)
+	if err != nil {
+		return snap, err
+	}
+	snap.matchedCond = matchedPodsCondition(wc.Generation, snap.summary)
+	snap.shadowedCond = shadowedByUserPDBCondition(wc.Generation, snap.summary)
+	snap.hasSummary = true
+	return snap, nil
+}
+
+func (r *WorkloadClassReconciler) listNamespacePDBs(ctx context.Context, wc *workloadsv1.WorkloadClass) (owned, userPDBs []policyv1.PodDisruptionBudget, err error) {
 	pdbs := &policyv1.PodDisruptionBudgetList{}
 	if err := r.List(ctx, pdbs, client.InNamespace(wc.Namespace)); err != nil {
-		r.reenqueueLeases(wc, pendingLeases...)
-		return 0, fmt.Errorf("failed to list PodDisruptionBudgets: %w", err)
+		return nil, nil, fmt.Errorf("failed to list PodDisruptionBudgets: %w", err)
 	}
-	var owned, userPDBs []policyv1.PodDisruptionBudget
 	for _, pdb := range pdbs.Items {
 		switch {
 		case metav1.IsControlledBy(&pdb, wc):
@@ -231,27 +342,63 @@ func (r *WorkloadClassReconciler) reconcilePDBs(ctx context.Context, wc *workloa
 			userPDBs = append(userPDBs, pdb)
 		}
 	}
+	return owned, userPDBs, nil
+}
 
+func (r *WorkloadClassReconciler) reconcilePDBs(ctx context.Context, wc *workloadsv1.WorkloadClass, condition metav1.Condition, hasGuardrails bool, pendingLeases []utils.PendingLease) (time.Duration, error) {
+	if !wc.DeletionTimestamp.IsZero() {
+		logf.FromContext(ctx).Info("WorkloadClass is being deleted, skipping PDB reconciliation")
+		return 0, nil
+	}
+	owned, userPDBs, err := r.listNamespacePDBs(ctx, wc)
+	if err != nil {
+		r.reenqueueLeases(wc, pendingLeases...)
+		return 0, err
+	}
 	if !protectsPods(condition.Reason, hasGuardrails) {
-		log.Info("WorkloadClass is invalid, opening its PDBs")
+		logf.FromContext(ctx).Info("WorkloadClass is invalid, opening its PDBs")
 		return 0, r.openOwnedPDBs(ctx, wc, owned, userPDBs)
 	}
-
 	enforcedWC, err := utils.NamespaceEnforcedWorkloadClass(ctx, r.Client, wc.Namespace)
 	if err != nil {
 		r.reenqueueLeases(wc, pendingLeases...)
 		return 0, err
 	}
-	wcs := &workloadsv1.WorkloadClassList{}
-	if err := r.List(ctx, wcs, client.InNamespace(wc.Namespace)); err != nil {
+	wcList := &workloadsv1.WorkloadClassList{}
+	if err := r.List(ctx, wcList, client.InNamespace(wc.Namespace)); err != nil {
 		r.reenqueueLeases(wc, pendingLeases...)
 		return 0, fmt.Errorf("failed to list WorkloadClasses: %w", err)
 	}
-
-	governed, err := r.governedPods(ctx, wc, enforcedWC, wcs.Items, userPDBs)
+	summary, err := r.classifyClassPods(ctx, wc, enforcedWC, wcList.Items, userPDBs)
 	if err != nil {
 		r.reenqueueLeases(wc, pendingLeases...)
 		return 0, err
+	}
+	return r.reconcilePDBsWithSnapshot(ctx, wc, condition, hasGuardrails, pendingLeases, owned, userPDBs, enforcedWC, wcList.Items, summary.governed)
+}
+
+func (r *WorkloadClassReconciler) reconcilePDBsWithSnapshot(
+	ctx context.Context,
+	wc *workloadsv1.WorkloadClass,
+	condition metav1.Condition,
+	hasGuardrails bool,
+	pendingLeases []utils.PendingLease,
+	owned, userPDBs []policyv1.PodDisruptionBudget,
+	enforcedWC *workloadsv1.WorkloadClass,
+	wcs []workloadsv1.WorkloadClass,
+	governed []*corev1.Pod,
+) (time.Duration, error) {
+	log := logf.FromContext(ctx)
+
+	if !wc.DeletionTimestamp.IsZero() {
+		// Owned PDBs are garbage collected through their owner references.
+		log.Info("WorkloadClass is being deleted, skipping PDB reconciliation")
+		return 0, nil
+	}
+
+	if !protectsPods(condition.Reason, hasGuardrails) {
+		log.Info("WorkloadClass is invalid, opening its PDBs")
+		return 0, r.openOwnedPDBs(ctx, wc, owned, userPDBs)
 	}
 
 	leases := make(map[string]utils.PendingLease, len(pendingLeases))
@@ -286,7 +433,7 @@ func (r *WorkloadClassReconciler) reconcilePDBs(ctx context.Context, wc *workloa
 			continue
 		}
 		if utils.IsPodActive(pod) && !utils.IsPodCoveredByUserPDB(pod, userPDBs) {
-			if bestMatch := utils.BestMatchWorkloadClassForPod(pod, enforcedWC, wcs.Items); bestMatch != nil && bestMatch.Name != wc.Name && passedValidation(bestMatch, hasGuardrails) {
+			if bestMatch := utils.BestMatchWorkloadClassForPod(pod, enforcedWC, wcs); bestMatch != nil && bestMatch.Name != wc.Name && passedValidation(bestMatch, hasGuardrails) {
 				// Another WorkloadClass governs the Pod now and will adopt its PDB.
 				continue
 			}
@@ -297,43 +444,124 @@ func (r *WorkloadClassReconciler) reconcilePDBs(ctx context.Context, wc *workloa
 	return requeue, errors.Join(errs...)
 }
 
-// governedPods returns the active Pods governed by the WorkloadClass that are not covered by a user-created PDB.
-func (r *WorkloadClassReconciler) governedPods(ctx context.Context, wc, enforcedWC *workloadsv1.WorkloadClass, wcs []workloadsv1.WorkloadClass, userPDBs []policyv1.PodDisruptionBudget) ([]*corev1.Pod, error) {
+// classifyClassPods classifies active Pods whose best-match WorkloadClass is wc into governed Pods
+// and Pods shadowed by user-created PDBs. An invalid PodSelector sets invalidSelector=true so validation
+// status updates are not blocked and observability conditions report Status=Unknown instead of False.
+func (r *WorkloadClassReconciler) classifyClassPods(ctx context.Context, wc, enforcedWC *workloadsv1.WorkloadClass, wcs []workloadsv1.WorkloadClass, userPDBs []policyv1.PodDisruptionBudget) (podGovernanceSummary, error) {
 	if enforcedWC != nil && enforcedWC.Name != wc.Name {
 		// The namespace's enforced WorkloadClass governs every Pod in the namespace.
-		return nil, nil
+		return podGovernanceSummary{}, nil
 	}
 
 	selector := labels.Everything()
 	if enforcedWC == nil {
 		if wc.Spec.PodSelector == nil {
 			// A WorkloadClass without a PodSelector is never the best match for a Pod.
-			return nil, nil
+			return podGovernanceSummary{}, nil
 		}
 		s, err := metav1.LabelSelectorAsSelector(wc.Spec.PodSelector)
 		if err != nil {
-			return nil, fmt.Errorf("invalid podSelector: %w", err)
+			return podGovernanceSummary{invalidSelector: true}, nil
 		}
 		selector = s
 	}
 
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(wc.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return nil, fmt.Errorf("failed to list Pods: %w", err)
+		return podGovernanceSummary{}, fmt.Errorf("failed to list Pods: %w", err)
 	}
 
-	var governed []*corev1.Pod
+	var summary podGovernanceSummary
+	pdbSet := sets.New[string]()
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if !utils.IsPodActive(pod) || utils.IsPodCoveredByUserPDB(pod, userPDBs) {
+		if !utils.IsPodActive(pod) {
 			continue
 		}
 		if bestMatch := utils.BestMatchWorkloadClassForPod(pod, enforcedWC, wcs); bestMatch == nil || bestMatch.Name != wc.Name {
 			continue
 		}
-		governed = append(governed, pod)
+		summary.matchedCount++
+		if matching := utils.MatchingUserPDBNames(pod, userPDBs); len(matching) > 0 {
+			summary.shadowedCount++
+			pdbSet.Insert(matching...)
+			continue
+		}
+		summary.governed = append(summary.governed, pod)
 	}
-	return governed, nil
+	summary.shadowingPDBs = sets.List(pdbSet)
+	return summary, nil
+}
+
+func matchedPodsCondition(generation int64, summary podGovernanceSummary) metav1.Condition {
+	if summary.invalidSelector {
+		return metav1.Condition{
+			Type:               workloadsv1.ConditionTypeMatchedPods,
+			Status:             metav1.ConditionUnknown,
+			Reason:             workloadsv1.ReasonInvalidPodSelector,
+			Message:            "Cannot evaluate matched Pods because podSelector is invalid",
+			ObservedGeneration: generation,
+			LastTransitionTime: metav1.Now(),
+		}
+	}
+	if summary.matchedCount == 0 {
+		return metav1.Condition{
+			Type:               workloadsv1.ConditionTypeMatchedPods,
+			Status:             metav1.ConditionFalse,
+			Reason:             workloadsv1.ReasonZeroMatchedPods,
+			Message:            "WorkloadClass matches no active Pods",
+			ObservedGeneration: generation,
+			LastTransitionTime: metav1.Now(),
+		}
+	}
+	return metav1.Condition{
+		Type:               workloadsv1.ConditionTypeMatchedPods,
+		Status:             metav1.ConditionTrue,
+		Reason:             workloadsv1.ReasonPodsMatched,
+		Message:            "WorkloadClass matches at least one active Pod",
+		ObservedGeneration: generation,
+		LastTransitionTime: metav1.Now(),
+	}
+}
+
+func shadowedByUserPDBCondition(generation int64, summary podGovernanceSummary) metav1.Condition {
+	if summary.invalidSelector {
+		return metav1.Condition{
+			Type:               workloadsv1.ConditionTypeShadowedByUserPDB,
+			Status:             metav1.ConditionUnknown,
+			Reason:             workloadsv1.ReasonInvalidPodSelector,
+			Message:            "Cannot evaluate user PDB shadowing because podSelector is invalid",
+			ObservedGeneration: generation,
+			LastTransitionTime: metav1.Now(),
+		}
+	}
+	if summary.shadowedCount == 0 {
+		return metav1.Condition{
+			Type:               workloadsv1.ConditionTypeShadowedByUserPDB,
+			Status:             metav1.ConditionFalse,
+			Reason:             workloadsv1.ReasonNotShadowed,
+			Message:            "No matched Pods are shadowed by user-created PodDisruptionBudgets",
+			ObservedGeneration: generation,
+			LastTransitionTime: metav1.Now(),
+		}
+	}
+	return metav1.Condition{
+		Type:               workloadsv1.ConditionTypeShadowedByUserPDB,
+		Status:             metav1.ConditionTrue,
+		Reason:             workloadsv1.ReasonShadowedByUserPDB,
+		Message:            "One or more matched Pods are shadowed by user-created PodDisruptionBudgets",
+		ObservedGeneration: generation,
+		LastTransitionTime: metav1.Now(),
+	}
+}
+
+func shadowedByUserPDBEventMessage(shadowedCount int, pdbNames []string) string {
+	limit := min(len(pdbNames), maxReportedOverlaps)
+	listed := utils.QuotedList(pdbNames[:limit])
+	if extra := len(pdbNames) - limit; extra > 0 {
+		listed = fmt.Sprintf("%s, and %d more", listed, extra)
+	}
+	return truncateMessage(fmt.Sprintf("%d matched Pod(s) are shadowed by user-created PodDisruptionBudget(s): %s", shadowedCount, listed), maxConditionMessageLen)
 }
 
 // reconcilePodPDB reconciles the PDB of a single governed Pod and returns the remaining time of its active lease,
@@ -578,32 +806,9 @@ func (r *WorkloadClassReconciler) calculateReadiness(ctx context.Context, wc *wo
 	}
 
 	// Get pods for the next two checks
-	pods := &corev1.PodList{}
-	selector, err := utils.WorkloadClassPodSelector(ctx, r.Client, wc)
+	matchedPods, err := r.matchedWorkloadPods(ctx, wc)
 	if err != nil {
 		return workloadsv1.ReadinessNotReady, 0, err
-	}
-	if err := r.List(ctx, pods, client.InNamespace(wc.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return workloadsv1.ReadinessNotReady, 0, err
-	}
-	enforcedWC, err := utils.NamespaceEnforcedWorkloadClass(ctx, r.Client, wc.Namespace)
-	if err != nil {
-		return workloadsv1.ReadinessNotReady, 0, err
-	}
-	wcs := &workloadsv1.WorkloadClassList{}
-	if err := r.List(ctx, wcs, client.InNamespace(wc.Namespace)); err != nil {
-		return workloadsv1.ReadinessNotReady, 0, err
-	}
-
-	var matchedPods []corev1.Pod
-	for _, pod := range pods.Items {
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		if bestMatch := utils.BestMatchWorkloadClassForPod(&pod, enforcedWC, wcs.Items); bestMatch == nil || bestMatch.Name != wc.Name {
-			continue
-		}
-		matchedPods = append(matchedPods, pod)
 	}
 
 	// 4. Check Pod Ages (Min Initial Run) and if grace periods have passed (GraceTerminationDurationSeconds)
@@ -636,6 +841,121 @@ func (r *WorkloadClassReconciler) calculateReadiness(ctx context.Context, wc *wo
 	}
 
 	return workloadsv1.ReadinessReady, nextWindow, nil
+}
+
+// matchedWorkloadPods returns all non-terminal Pods in wc's namespace whose best-match
+// WorkloadClass is wc.
+func (r *WorkloadClassReconciler) matchedWorkloadPods(ctx context.Context, wc *workloadsv1.WorkloadClass) ([]corev1.Pod, error) {
+	enforcedWC, err := utils.NamespaceEnforcedWorkloadClass(ctx, r.Client, wc.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	if enforcedWC != nil && enforcedWC.Name != wc.Name {
+		return nil, nil
+	}
+
+	selector := labels.Everything()
+	if enforcedWC == nil {
+		if wc.Spec.PodSelector == nil {
+			return nil, nil
+		}
+		s, err := metav1.LabelSelectorAsSelector(wc.Spec.PodSelector)
+		if err != nil {
+			return nil, fmt.Errorf("invalid podSelector: %w", err)
+		}
+		selector = s
+	}
+
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(wc.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return nil, err
+	}
+	wcs := &workloadsv1.WorkloadClassList{}
+	if err := r.List(ctx, wcs, client.InNamespace(wc.Namespace)); err != nil {
+		return nil, err
+	}
+
+	var matched []corev1.Pod
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if bestMatch := utils.BestMatchWorkloadClassForPod(pod, enforcedWC, wcs.Items); bestMatch == nil || bestMatch.Name != wc.Name {
+			continue
+		}
+		matched = append(matched, *pod)
+	}
+	return matched, nil
+}
+
+// deriveLastDisruptionTime derives a monotonic update for wc.Status.LastDisruptionTime from the
+// oldest active governed Pod's CreationTimestamp.
+//
+// It returns (next, true) only when at least one active Pod has a non-zero CreationTimestamp and
+// the oldest such timestamp (truncated to whole seconds to match RFC3339 status serialization) is
+// strictly after the current baseline (wc.Status.LastDisruptionTime if set, otherwise
+// wc.CreationTimestamp). It never moves LastDisruptionTime backwards when adopting older Pods.
+func deriveLastDisruptionTime(wc *workloadsv1.WorkloadClass, pods []corev1.Pod) (*metav1.Time, bool) {
+	if wc == nil {
+		return nil, false
+	}
+	var oldest metav1.Time
+	for i := range pods {
+		pod := &pods[i]
+		if !utils.IsPodActive(pod) || pod.CreationTimestamp.IsZero() {
+			continue
+		}
+		if oldest.IsZero() || pod.CreationTimestamp.Before(&oldest) {
+			oldest = pod.CreationTimestamp
+		}
+	}
+	if oldest.IsZero() {
+		return nil, false
+	}
+
+	baseline := wc.CreationTimestamp
+	if wc.Status.LastDisruptionTime != nil {
+		baseline = *wc.Status.LastDisruptionTime
+	}
+	truncated := metav1.NewTime(oldest.Truncate(time.Second))
+	if !baseline.IsZero() && !truncated.After(baseline.Truncate(time.Second)) {
+		return nil, false
+	}
+	return &truncated, true
+}
+
+// nextLastDisruptionTime advances wc.Status.LastDisruptionTime in memory when the oldest active
+// governed Pod's CreationTimestamp is strictly after the current baseline, returning the new
+// timestamp so it can also be persisted inside UpdateWorkloadClassStatus.
+func (r *WorkloadClassReconciler) nextLastDisruptionTime(ctx context.Context, wc *workloadsv1.WorkloadClass, disruptionCond *metav1.Condition) (*metav1.Time, error) {
+	if !utils.IsValidated(disruptionCond) {
+		return nil, nil
+	}
+	matchedPods, err := r.matchedWorkloadPods(ctx, wc)
+	if err != nil {
+		return nil, err
+	}
+	next, ok := deriveLastDisruptionTime(wc, matchedPods)
+	if !ok {
+		return nil, nil
+	}
+	wc.Status.LastDisruptionTime = next
+	return next, nil
+}
+
+// applyMonotonicLastDisruptionTime sets wc.Status.LastDisruptionTime to next only if next is
+// non-nil and strictly after any existing timestamp (truncated to whole seconds).
+func applyMonotonicLastDisruptionTime(wc *workloadsv1.WorkloadClass, next *metav1.Time) bool {
+	if next == nil {
+		return false
+	}
+	if wc.Status.LastDisruptionTime != nil && !next.After(wc.Status.LastDisruptionTime.Truncate(time.Second)) {
+		return false
+	}
+	t := *next
+	wc.Status.LastDisruptionTime = &t
+	return true
 }
 
 // placementPluginCondition returns a PlacementPluginAttached metav1.Condition from the WorkloadClass status if it matches
@@ -851,12 +1171,28 @@ func truncateMessage(msg string, maxLen int) string {
 	return msg[:cut] + ellipsis
 }
 
+// isExcludedSystemNamespace reports whether ns is excluded from the disruption validating webhook's
+// namespaceSelector so evicting control-plane pods cannot deadlock node drains.
+func isExcludedSystemNamespace(ns string) bool {
+	switch ns {
+	case "kube-system", "cert-manager", "workload-class-system":
+		return true
+	default:
+		return false
+	}
+}
+
 // validateSpec validates the fields of the WorkloadClass spec that are not fully enforced by the
 // CRD OpenAPI/CEL schema (semantic LabelSelector validation, valid weekday names, and IANA time zone
 // database lookup), and acts as defense-in-depth for rules also checked at admission time (such as
 // rejecting the 'Local' time zone).
 func validateSpec(wc *workloadsv1.WorkloadClass) []string {
 	var violations []string
+	if isExcludedSystemNamespace(wc.Namespace) {
+		violations = append(violations, fmt.Sprintf(
+			"namespace %q is excluded from the disruption validating webhook; disruption policy cannot be enforced here",
+			wc.Namespace))
+	}
 	if wc.Spec.PodSelector != nil {
 		if _, err := metav1.LabelSelectorAsSelector(wc.Spec.PodSelector); err != nil {
 			violations = append(violations, fmt.Sprintf("`podSelector` must be a valid label selector: %v", err))

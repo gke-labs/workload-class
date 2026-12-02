@@ -238,7 +238,19 @@ NAME                                        MIN AVAILABLE   MAX UNAVAILABLE   AL
 workload-test-deployment-5f8c7d9b6c-x2k4p   N/A             0                 0                     2m
 ```
 
-> **NOTE:** The controller only creates PDBs for a `WorkloadClass` that passed validation against at least one `WorkloadClassGuardrail`.
+> **NOTE:** The controller only creates PDBs for a `WorkloadClass` that passed validation against at least one `WorkloadClassGuardrail`. The system namespaces `kube-system`, `cert-manager`, and `workload-class-system` (or the Helm `.Release.Namespace`) are excluded from the `vpoddisruption.gke.io` validating webhook to prevent node-drain deadlocks; `WorkloadClass` objects placed in those namespaces are marked `Validated=False` and do not receive closed Per-Pod PDBs. When a `WorkloadClass` is not protecting pods (its PDBs are opened due to guardrail violations, an invalid spec, no guardrails, or selector overlap without guardrails) or an authorized-subject lease is active, managed Per-Pod PDBs always force `unhealthyPodEvictionPolicy: AlwaysAllow` regardless of `spec.disruptionPolicy.unhealthyPodEvictionPolicy`.
+>
+> **Upgrade note:** Before [`#126`](https://github.com/gke-labs/workload-class/pull/126), every managed Per-Pod PDB used `IfHealthyBudget`. On the first reconcile after upgrading to a version that includes [`#126`](https://github.com/gke-labs/workload-class/pull/126), existing open Per-Pod PDBs (`maxUnavailable: 100%`)—including open-window (`Ready`/`Overdue`) PDBs, PDBs opened because the `WorkloadClass` is not protecting pods, and authorized-subject leased PDBs—switch from `IfHealthyBudget` to `AlwaysAllow`, so unhealthy (`Running` but not `Ready`) pods become evictable (previously, a single-pod PDB with no healthy pods rejected their eviction). Setting `spec.disruptionPolicy.unhealthyPodEvictionPolicy: IfHealthyBudget` restores the prior behavior for open disruption windows (`Ready`/`Overdue`), but does **not** apply to PDBs opened for non-protecting `WorkloadClass`es or active leases, where `AlwaysAllow` is always forced.
+
+### Emergency Override & Last-Resort Recovery
+
+Setting `spec.constraints.disruption.emergencyOverride: true` on any `WorkloadClassGuardrail` places every `WorkloadClass` in the cluster into `MaintenanceReadiness: Ready`, opens managed Per-Pod PDBs to `maxUnavailable: 100%`, and instructs the disruption webhook to admit evictions immediately.
+
+> **WARNING:** Because both `vpoddisruption.gke.io` and `vworkloadclassguardrail-v1.kb.io` run with `failurePolicy: Fail`, toggling `emergencyOverride: true` requires a healthy controller-manager. If the manager is down and blocking drains or `WorkloadClassGuardrail` updates, remove the validating webhook configuration and managed Per-Pod PDBs directly:
+> ```sh
+> kubectl delete validatingwebhookconfiguration workload-class-validating-webhook-configuration
+> kubectl delete pdb -A -l workloads.gke.io/pod-uid
+> ```
 
 ### Ownership and Cleanup
 
