@@ -245,7 +245,7 @@ spec:
       name: Validated
       type: string
     - jsonPath: .status.conditions[?(@.type=='ResourceManagementValidated')].status
-      name: Autoscaling
+      name: ResourceMgmt
       type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
