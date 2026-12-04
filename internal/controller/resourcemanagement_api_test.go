@@ -198,6 +198,31 @@ var _ = Describe("ResourceManagement API", func() {
 					},
 				}},
 				"only cpu and memory are supported"),
+			Entry("a negative bounds.min", "rm-api-bounds-negative-min",
+				&workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{
+					Bounds: &workloadsv1.ContainerBounds{
+						Min: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("-100m")},
+						Max: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+					},
+				}},
+				"quantities must not be negative"),
+			Entry("a negative bounds.max", "rm-api-bounds-negative-max",
+				&workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{
+					Bounds: &workloadsv1.ContainerBounds{
+						Max: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("-1Gi")},
+					},
+				}},
+				"quantities must not be negative"),
+			Entry("the \"*\" wildcard in excludeContainers", "rm-api-exclude-wildcard",
+				&workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{
+					ExcludeContainers: []string{"*"},
+				}},
+				"should match"),
+			Entry("an empty name in excludeContainers", "rm-api-exclude-empty",
+				&workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{
+					ExcludeContainers: []string{""},
+				}},
+				"should be at least 1 chars long"),
 		)
 
 		// Typed clients omit empty lists and can't send integer quantities, so these specs use unstructured objects
@@ -281,6 +306,14 @@ var _ = Describe("ResourceManagement API", func() {
 					Max: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
 				}},
 				"min must not exceed max for any resource"),
+			Entry("the Object metric type, which WorkloadClasses never allow", "rm-api-guardrail-object-metric",
+				&workloadsv1.ResourceManagementConstraints{AllowedMetricTypes: []autoscalingv2.MetricSourceType{autoscalingv2.ObjectMetricSourceType}},
+				"Unsupported value: \"Object\""),
+			Entry("a negative containerBounds.min", "rm-api-guardrail-bounds-negative",
+				&workloadsv1.ResourceManagementConstraints{ContainerBounds: &workloadsv1.ContainerBounds{
+					Min: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("-1")},
+				}},
+				"quantities must not be negative"),
 		)
 	})
 })

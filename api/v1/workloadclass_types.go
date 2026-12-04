@@ -381,9 +381,13 @@ type Rightsizing struct {
 	// +kubebuilder:default=InPlacePreferred
 	UpdateStrategy RightsizingUpdateStrategy `json:"updateStrategy,omitempty"`
 
-	// ExcludeContainers lists the containers that rightsizing leaves alone, such as sidecars.
+	// ExcludeContainers lists the containers that rightsizing leaves alone, such as sidecars. Each entry is a
+	// container name (a DNS label), so neither an empty name nor the "*" wildcard is accepted.
 	// +optional
 	// +listType=set
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	ExcludeContainers []string `json:"excludeContainers,omitempty"`
 
 	// Bounds sets the per-container floor and ceiling for the sizes that rightsizing sets. Where unset, the
@@ -396,18 +400,20 @@ type Rightsizing struct {
 // rightsizing sets.
 // +kubebuilder:validation:XValidation:rule="!has(self.min) || !has(self.max) || self.min.all(r, !(r in self.max) || quantity(string(self.min[r])).compareTo(quantity(string(self.max[r]))) <= 0)",message="min must not exceed max for any resource"
 type ContainerBounds struct {
-	// Min is the per-container floor, by resource.
+	// Min is the per-container floor, by resource. Quantities must not be negative.
 	// +optional
 	// +kubebuilder:validation:Type=object
 	// +kubebuilder:validation:MaxProperties=2
 	// +kubebuilder:validation:XValidation:rule="self.all(r, r == 'cpu' || r == 'memory')",message="only cpu and memory are supported"
+	// +kubebuilder:validation:XValidation:rule="self.all(r, quantity(string(self[r])).compareTo(quantity('0')) >= 0)",message="quantities must not be negative"
 	Min corev1.ResourceList `json:"min,omitempty"`
 
-	// Max is the per-container ceiling, by resource.
+	// Max is the per-container ceiling, by resource. Quantities must not be negative.
 	// +optional
 	// +kubebuilder:validation:Type=object
 	// +kubebuilder:validation:MaxProperties=2
 	// +kubebuilder:validation:XValidation:rule="self.all(r, r == 'cpu' || r == 'memory')",message="only cpu and memory are supported"
+	// +kubebuilder:validation:XValidation:rule="self.all(r, quantity(string(self[r])).compareTo(quantity('0')) >= 0)",message="quantities must not be negative"
 	Max corev1.ResourceList `json:"max,omitempty"`
 }
 

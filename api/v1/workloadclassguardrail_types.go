@@ -96,10 +96,10 @@ type ResourceManagementConstraints struct {
 	AllowedAutoscalingProfiles []AutoscalingProfile `json:"allowedAutoscalingProfiles,omitempty"`
 
 	// AllowedMetricTypes lists the HorizontalPodAutoscaler metric types that WorkloadClasses may use. Empty allows
-	// all metric types.
+	// all metric types. Object is not listed, because WorkloadClasses never allow Object metrics.
 	// +optional
 	// +listType=set
-	// +kubebuilder:validation:items:Enum=Object;Pods;Resource;ContainerResource;External
+	// +kubebuilder:validation:items:Enum=Pods;Resource;ContainerResource;External
 	AllowedMetricTypes []autoscalingv2.MetricSourceType `json:"allowedMetricTypes,omitempty"`
 
 	// ContainerBounds is the widest per-container range that rightsizing may use. A WorkloadClass's rightsizing

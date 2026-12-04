@@ -902,11 +902,15 @@ spec:
                               pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                               x-kubernetes-int-or-string: true
                             description: Max is the per-container ceiling, by resource.
+                              Quantities must not be negative.
                             maxProperties: 2
                             type: object
                             x-kubernetes-validations:
                             - message: only cpu and memory are supported
                               rule: self.all(r, r == 'cpu' || r == 'memory')
+                            - message: quantities must not be negative
+                              rule: self.all(r, quantity(string(self[r])).compareTo(quantity('0'))
+                                >= 0)
                           min:
                             additionalProperties:
                               anyOf:
@@ -915,11 +919,15 @@ spec:
                               pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                               x-kubernetes-int-or-string: true
                             description: Min is the per-container floor, by resource.
+                              Quantities must not be negative.
                             maxProperties: 2
                             type: object
                             x-kubernetes-validations:
                             - message: only cpu and memory are supported
                               rule: self.all(r, r == 'cpu' || r == 'memory')
+                            - message: quantities must not be negative
+                              rule: self.all(r, quantity(string(self[r])).compareTo(quantity('0'))
+                                >= 0)
                         type: object
                         x-kubernetes-validations:
                         - message: min must not exceed max for any resource
@@ -927,9 +935,13 @@ spec:
                             !(r in self.max) || quantity(string(self.min[r])).compareTo(quantity(string(self.max[r])))
                             <= 0)'
                       excludeContainers:
-                        description: ExcludeContainers lists the containers that rightsizing
-                          leaves alone, such as sidecars.
+                        description: |-
+                          ExcludeContainers lists the containers that rightsizing leaves alone, such as sidecars. Each entry is a
+                          container name (a DNS label), so neither an empty name nor the "*" wildcard is accepted.
                         items:
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                           type: string
                         type: array
                         x-kubernetes-list-type: set
