@@ -41,10 +41,10 @@ func TestBuildHPA(t *testing.T) {
 
 	t.Run("no_autoscaling", func(t *testing.T) {
 		for name, wc := range map[string]*workloadsv1.WorkloadClass{
-			"nil_workload_class":      nil,
-			"no_resource_management":  newWC(nil),
-			"rightsizing_only":        newWC(&workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{}}),
-			"empty_resourcemanagment": newWC(&workloadsv1.ResourceManagement{}),
+			"nil_workload_class":       nil,
+			"no_resource_management":   newWC(nil),
+			"rightsizing_only":         newWC(&workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{}}),
+			"empty_resourcemanagement": newWC(&workloadsv1.ResourceManagement{}),
 		} {
 			if got := BuildHPA(wc, workload); got != nil {
 				t.Errorf("%s: BuildHPA() = %+v, want nil", name, got)
@@ -125,9 +125,8 @@ func TestHPABehaviorForProfile(t *testing.T) {
 	balancedUp := rules{window: 0, policies: []autoscalingv2.HPAScalingPolicy{pods(4, 15), percent(100, 15)}}
 
 	testCases := []struct {
-		profile       workloadsv1.AutoscalingProfile
-		up, down      rules
-		wantDifferent bool
+		profile  workloadsv1.AutoscalingProfile
+		up, down rules
 	}{
 		{profile: workloadsv1.AutoscalingProfileResponsive, up: balancedUp, down: rules{60, []autoscalingv2.HPAScalingPolicy{percent(100, 15)}}},
 		{profile: workloadsv1.AutoscalingProfileBalanced, up: balancedUp, down: rules{300, []autoscalingv2.HPAScalingPolicy{percent(100, 15)}}},
