@@ -326,7 +326,7 @@ func (r *WorkloadAutoscalingReconciler) SetupWithManager(mgr ctrl.Manager) error
 		Watches(
 			&autoscalingv2.HorizontalPodAutoscaler{},
 			handler.EnqueueRequestsFromMapFunc(r.hpaTarget),
-			builder.WithPredicates(userAutoscalerPredicate()),
+			builder.WithPredicates(userAutoscalerPredicate(hpaScaleTargetRef)),
 		).
 		Named("workloadautoscaling-" + strings.ToLower(r.Workload.Kind)).
 		Complete(r)
@@ -422,11 +422,36 @@ func metadataChanged(oldObj, newObj client.Object) bool {
 		!equality.Semantic.DeepEqual(oldObj.GetOwnerReferences(), newObj.GetOwnerReferences())
 }
 
-// userAutoscalerPredicate passes events for autoscalers that are not managed by a WorkloadClass.
-func userAutoscalerPredicate() predicate.Funcs {
-	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
-		return !utils.IsWorkloadClassManagedAutoscaler(obj)
-	})
+// userAutoscalerPredicate passes the events that can change which workloads a user-created autoscaler targets:
+// the creation and deletion of autoscalers that are not managed by a WorkloadClass, and updates that change the
+// target of such an autoscaler (as returned by targetOf) or whether it is managed by a WorkloadClass, which adding
+// or removing the managed-by label does. Other updates, such as the frequent status updates that the autoscaler
+// controllers write, are ignored.
+//
+// On updates, the EnqueueRequestsFromMapFunc handler enqueues the targets of both the old and the new object, so a
+// retargeted autoscaler reconciles both the workload it left and the one it now targets.
+func userAutoscalerPredicate(targetOf func(client.Object) any) predicate.Funcs {
+	unmanaged := func(obj client.Object) bool { return !utils.IsWorkloadClassManagedAutoscaler(obj) }
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return unmanaged(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return unmanaged(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return unmanaged(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldUnmanaged, newUnmanaged := unmanaged(e.ObjectOld), unmanaged(e.ObjectNew)
+			if !oldUnmanaged && !newUnmanaged {
+				return false
+			}
+			return oldUnmanaged != newUnmanaged || !equality.Semantic.DeepEqual(targetOf(e.ObjectOld), targetOf(e.ObjectNew))
+		},
+	}
+}
+
+// hpaScaleTargetRef returns the scale target reference of a HorizontalPodAutoscaler, or nil for another object.
+func hpaScaleTargetRef(obj client.Object) any {
+	if hpa, ok := obj.(*autoscalingv2.HorizontalPodAutoscaler); ok {
+		return hpa.Spec.ScaleTargetRef
+	}
+	return nil
 }
 
 // workloadClassAutoscalingPredicate passes WorkloadClass creation and deletion, spec changes, and changes to the

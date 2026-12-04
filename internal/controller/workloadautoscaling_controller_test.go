@@ -504,14 +504,67 @@ func TestWorkloadClassAutoscalingPredicate(t *testing.T) {
 }
 
 func TestUserAutoscalerPredicate(t *testing.T) {
-	p := userAutoscalerPredicate()
-	managed := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Labels: utils.ManagedAutoscalerLabels("web")}}
-	user := &autoscalingv2.HorizontalPodAutoscaler{}
+	p := userAutoscalerPredicate(hpaScaleTargetRef)
+	user := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Name: "web"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "web"},
+			MaxReplicas:    5,
+		},
+	}
+	managed := user.DeepCopy()
+	managed.Labels = utils.ManagedAutoscalerLabels("web")
+
 	if p.Create(event.CreateEvent{Object: managed}) {
 		t.Errorf("Create() = true for a managed autoscaler, want false")
 	}
 	if !p.Create(event.CreateEvent{Object: user}) {
 		t.Errorf("Create() = false for a user autoscaler, want true")
+	}
+	if p.Delete(event.DeleteEvent{Object: managed}) || !p.Delete(event.DeleteEvent{Object: user}) {
+		t.Errorf("Delete() must pass only for a user autoscaler")
+	}
+
+	with := func(base *autoscalingv2.HorizontalPodAutoscaler, mutate func(*autoscalingv2.HorizontalPodAutoscaler)) *autoscalingv2.HorizontalPodAutoscaler {
+		hpa := base.DeepCopy()
+		mutate(hpa)
+		return hpa
+	}
+	testCases := []struct {
+		name     string
+		old, new *autoscalingv2.HorizontalPodAutoscaler
+		want     bool
+	}{
+		{
+			name: "user_status_update",
+			old:  user,
+			new:  with(user, func(h *autoscalingv2.HorizontalPodAutoscaler) { h.Status.CurrentReplicas = 3 }),
+		},
+		{
+			name: "user_spec_change_keeping_the_target",
+			old:  user,
+			new:  with(user, func(h *autoscalingv2.HorizontalPodAutoscaler) { h.Spec.MaxReplicas = 10 }),
+		},
+		{
+			name: "user_retargeted",
+			old:  user,
+			new:  with(user, func(h *autoscalingv2.HorizontalPodAutoscaler) { h.Spec.ScaleTargetRef.Name = "api" }),
+			want: true,
+		},
+		{name: "managed_label_added", old: user, new: managed, want: true},
+		{name: "managed_label_removed", old: managed, new: user, want: true},
+		{
+			name: "managed_change",
+			old:  managed,
+			new:  with(managed, func(h *autoscalingv2.HorizontalPodAutoscaler) { h.Spec.ScaleTargetRef.Name = "api" }),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.Update(event.UpdateEvent{ObjectOld: tc.old, ObjectNew: tc.new}); got != tc.want {
+				t.Errorf("Update() = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
 
