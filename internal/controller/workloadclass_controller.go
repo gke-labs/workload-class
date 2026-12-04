@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -119,7 +120,7 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// CreationTimestamp before calculating readiness. Requiring every active governed Pod to be
 	// newer than the current baseline prevents a single-Pod eviction during an Overdue drain or
 	// upgrade from resetting Overdue and closing the remaining Pods' Per-Pod PDBs.
-	nextLastDisruption, err := r.nextLastDisruptionTime(ctx, wc, &disruptionCond)
+	nextLastDisruption, matchedPods, hasMatchedPods, err := r.nextLastDisruptionTime(ctx, wc, &disruptionCond)
 	if err != nil {
 		log.Error(err, "Failed to list governed Pods for LastDisruptionTime calculation")
 		return ctrl.Result{}, err
@@ -133,7 +134,7 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if utils.HasGuardrailEmergencyOverride(guardrails.Items) {
 		readiness = workloadsv1.ReadinessReady
 	} else {
-		readiness, nextReconcile, err = r.calculateReadiness(ctx, wc)
+		readiness, nextReconcile, err = r.calculateReadinessWithPods(ctx, wc, matchedPods, hasMatchedPods)
 		if err != nil {
 			log.Error(err, "Failed to calculate readiness")
 			return ctrl.Result{}, err
@@ -770,7 +771,14 @@ func (r *WorkloadClassReconciler) getPod(ctx context.Context, namespace, name st
 // For PDB names that were truncated to MaxPDBNameLength, it falls back to matching Pods in the namespace by
 // utils.PDBName(pod.Name) if the direct lookup by stripped prefix finds no Pod.
 func (r *WorkloadClassReconciler) getPodForPDB(ctx context.Context, namespace string, pdb *policyv1.PodDisruptionBudget) (*corev1.Pod, error) {
-	pod, err := r.getPod(ctx, namespace, utils.PodNameFromPDBName(pdb.Name))
+	if utils.IsGroupPDB(pdb) {
+		return nil, fmt.Errorf("PDB %s/%s is a Group PDB, not a Per-Pod PDB", namespace, pdb.Name)
+	}
+	podName := utils.PodNameFromPDBName(pdb.Name)
+	if podName == "" {
+		return nil, fmt.Errorf("PDB %s/%s does not match the Per-Pod PDB naming prefix", namespace, pdb.Name)
+	}
+	pod, err := r.getPod(ctx, namespace, podName)
 	if err != nil || pod != nil || len(pdb.Name) < utils.MaxPDBNameLength {
 		return pod, err
 	}
@@ -805,6 +813,10 @@ func protectsPods(reason string, hasGuardrails bool) bool {
 }
 
 func (r *WorkloadClassReconciler) calculateReadiness(ctx context.Context, wc *workloadsv1.WorkloadClass) (workloadsv1.MaintenanceReadiness, time.Duration, error) {
+	return r.calculateReadinessWithPods(ctx, wc, nil, false)
+}
+
+func (r *WorkloadClassReconciler) calculateReadinessWithPods(ctx context.Context, wc *workloadsv1.WorkloadClass, matchedPods []corev1.Pod, hasMatchedPods bool) (workloadsv1.MaintenanceReadiness, time.Duration, error) {
 	log := logf.FromContext(ctx)
 	now := time.Now().UTC()
 
@@ -826,10 +838,13 @@ func (r *WorkloadClassReconciler) calculateReadiness(ctx context.Context, wc *wo
 		return workloadsv1.ReadinessNotReady, minPositiveDuration(nextWindow, untilOverdue), nil
 	}
 
-	// Get pods for the next two checks
-	matchedPods, err := r.matchedWorkloadPods(ctx, wc)
-	if err != nil {
-		return workloadsv1.ReadinessNotReady, 0, err
+	// Get pods for the next two checks when not already loaded during LastDisruptionTime derivation.
+	if !hasMatchedPods {
+		var err error
+		matchedPods, err = r.matchedWorkloadPods(ctx, wc)
+		if err != nil {
+			return workloadsv1.ReadinessNotReady, 0, err
+		}
 	}
 
 	// 4. Check Pod Ages (Min Initial Run) and if grace periods have passed (GraceTerminationDurationSeconds)
@@ -948,21 +963,22 @@ func deriveLastDisruptionTime(wc *workloadsv1.WorkloadClass, pods []corev1.Pod) 
 
 // nextLastDisruptionTime advances wc.Status.LastDisruptionTime in memory when the oldest active
 // governed Pod's CreationTimestamp is strictly after the current baseline, returning the new
-// timestamp so it can also be persisted inside UpdateWorkloadClassStatus.
-func (r *WorkloadClassReconciler) nextLastDisruptionTime(ctx context.Context, wc *workloadsv1.WorkloadClass, disruptionCond *metav1.Condition) (*metav1.Time, error) {
+// timestamp (if advanced) along with the fetched matched Pods and whether they were loaded so
+// calculateReadinessWithPods can reuse them without re-listing.
+func (r *WorkloadClassReconciler) nextLastDisruptionTime(ctx context.Context, wc *workloadsv1.WorkloadClass, disruptionCond *metav1.Condition) (*metav1.Time, []corev1.Pod, bool, error) {
 	if !utils.IsValidated(disruptionCond) {
-		return nil, nil
+		return nil, nil, false, nil
 	}
 	matchedPods, err := r.matchedWorkloadPods(ctx, wc)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	next, ok := deriveLastDisruptionTime(wc, matchedPods)
 	if !ok {
-		return nil, nil
+		return nil, matchedPods, true, nil
 	}
 	wc.Status.LastDisruptionTime = next
-	return next, nil
+	return next, matchedPods, true, nil
 }
 
 // applyMonotonicLastDisruptionTime sets wc.Status.LastDisruptionTime to next only if next is
@@ -1204,11 +1220,25 @@ func truncateMessage(msg string, maxLen int) string {
 	return msg[:cut] + ellipsis
 }
 
+const (
+	podNamespaceEnvVar      = "POD_NAMESPACE"
+	defaultManagerNamespace = "workload-class-system"
+)
+
+// excludedManagerNamespace returns the controller manager's own namespace from POD_NAMESPACE
+// (populated via the Kubernetes downward API), falling back to workload-class-system when unset.
+func excludedManagerNamespace() string {
+	if ns := strings.TrimSpace(os.Getenv(podNamespaceEnvVar)); ns != "" {
+		return ns
+	}
+	return defaultManagerNamespace
+}
+
 // isExcludedSystemNamespace reports whether ns is excluded from the disruption validating webhook's
 // namespaceSelector so evicting control-plane pods cannot deadlock node drains.
 func isExcludedSystemNamespace(ns string) bool {
 	switch ns {
-	case "kube-system", "cert-manager", "workload-class-system":
+	case "kube-system", "cert-manager", excludedManagerNamespace():
 		return true
 	default:
 		return false
