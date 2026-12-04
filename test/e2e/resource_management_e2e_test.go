@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	vpav1 "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	"k8s.io/utils/ptr"
 
@@ -77,6 +78,10 @@ const (
 )
 
 var _ = Describe("Resource Management", Ordered, func() {
+	// initialResizePods holds the UIDs of the rmResize Pods created before their WorkloadClass. Comparing UIDs, rather
+	// than creation timestamps, which only have a 1-second granularity, tells them apart from recreated Pods.
+	var initialResizePods []types.UID
+
 	BeforeAll(func() {
 		By("installing metrics-server")
 		Expect(utils.InstallMetricsServer()).To(Succeed(), "Failed to install metrics-server")
@@ -188,7 +193,12 @@ var _ = Describe("Resource Management", Ordered, func() {
 		By("creating a Deployment before its WorkloadClass, so that its Pods start with their own requests")
 		Expect(applyObject(rmDeployment(rmResize, 2, rmPauseContainer()))).To(Succeed())
 		Eventually(func(g Gomega) {
-			g.Expect(rmRunningPods(g, rmResize)).To(HaveLen(2))
+			pods := rmRunningPods(g, rmResize)
+			g.Expect(pods).To(HaveLen(2))
+			initialResizePods = nil
+			for _, pod := range pods {
+				initialResizePods = append(initialResizePods, pod.UID)
+			}
 		}).Should(Succeed())
 
 		By("creating a WorkloadClass that rightsizes memory in Auto mode with the InPlacePreferred strategy")
@@ -268,9 +278,10 @@ var _ = Describe("Resource Management", Ordered, func() {
 			pods := rmRunningPods(g, rmResize)
 			var resized []string
 			for _, pod := range pods {
-				// The Pods were created before the WorkloadClass with rmInitialMemory, so a Pod with at least
-				// rmResizeMinMemory that never restarted was resized in place rather than recreated.
-				if pod.Spec.Containers[0].Resources.Requests.Memory().Cmp(minMemory) >= 0 && rmCreatedBeforeWorkloadClass(g, pod) {
+				// The initial Pods were created before the WorkloadClass with rmInitialMemory, so an initial Pod
+				// with at least rmResizeMinMemory that never restarted was resized in place rather than recreated.
+				if pod.Spec.Containers[0].Resources.Requests.Memory().Cmp(minMemory) >= 0 &&
+					slices.Contains(initialResizePods, pod.UID) && !rmRestarted(pod) {
 					resized = append(resized, pod.Name)
 				}
 			}
@@ -426,16 +437,9 @@ func rmRunningPods(g Gomega, app string) []corev1.Pod {
 	})
 }
 
-// rmCreatedBeforeWorkloadClass reports whether the Pod was created before its WorkloadClass, and never restarted.
-func rmCreatedBeforeWorkloadClass(g Gomega, pod corev1.Pod) bool {
-	wc := &workloadsv1.WorkloadClass{}
-	rmGet(g, "workloadclass", pod.Labels["app"], wc)
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.RestartCount > 0 {
-			return false
-		}
-	}
-	return pod.CreationTimestamp.Before(&wc.CreationTimestamp)
+// rmRestarted reports whether any container of the Pod restarted.
+func rmRestarted(pod corev1.Pod) bool {
+	return slices.ContainsFunc(pod.Status.ContainerStatuses, func(s corev1.ContainerStatus) bool { return s.RestartCount > 0 })
 }
 
 // expectResourceManagementValidated waits until the WorkloadClass has a current, passing
