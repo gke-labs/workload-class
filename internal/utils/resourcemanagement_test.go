@@ -140,7 +140,7 @@ func TestEffectiveResourceManagementConstraints(t *testing.T) {
 				}),
 			},
 			want: EffectiveResourceManagement{
-				// The intersection keeps the order of the first guardrail that sets the list.
+				// The intersection keeps the order of the first guardrail, by name, that sets the list.
 				AllowedRightsizingModes: []workloadsv1.RightsizingMode{workloadsv1.RightsizingModeRecommend, workloadsv1.RightsizingModeAuto},
 				AllowedMetricTypes:      []autoscalingv2.MetricSourceType{autoscalingv2.PodsMetricSourceType},
 				MaxReplicas:             ptr.To[int32](20),
@@ -190,6 +190,31 @@ func TestEffectiveResourceManagementConstraintsDoesNotModifyGuardrails(t *testin
 	}
 	if !equalQuantities(bounds.Min, resources("10m", "")) {
 		t.Errorf("guardrail containerBounds.min was modified: %v", bounds.Min)
+	}
+}
+
+// The informer cache lists guardrails in no particular order, so the result must not depend on it: neither the
+// order of the allowed lists nor the format of equal quantities written differently.
+func TestEffectiveResourceManagementConstraintsIgnoresGuardrailOrder(t *testing.T) {
+	a := rmGuardrail("a", &workloadsv1.ResourceManagementConstraints{
+		AllowedRightsizingModes: []workloadsv1.RightsizingMode{workloadsv1.RightsizingModeRecommend, workloadsv1.RightsizingModeAuto},
+		ContainerBounds:         &workloadsv1.ContainerBounds{Max: resources("1", "")},
+	})
+	b := rmGuardrail("b", &workloadsv1.ResourceManagementConstraints{
+		AllowedRightsizingModes: []workloadsv1.RightsizingMode{workloadsv1.RightsizingModeAuto, workloadsv1.RightsizingModeRecommend},
+		ContainerBounds:         &workloadsv1.ContainerBounds{Max: resources("1000m", "")},
+	})
+	forward := EffectiveResourceManagementConstraints([]workloadsv1.WorkloadClassGuardrail{a, b})
+	backward := EffectiveResourceManagementConstraints([]workloadsv1.WorkloadClassGuardrail{b, a})
+
+	wantModes := []workloadsv1.RightsizingMode{workloadsv1.RightsizingModeRecommend, workloadsv1.RightsizingModeAuto}
+	for _, got := range []EffectiveResourceManagement{forward, backward} {
+		if !slices.Equal(got.AllowedRightsizingModes, wantModes) {
+			t.Errorf("AllowedRightsizingModes = %v, want %v", got.AllowedRightsizingModes, wantModes)
+		}
+		if cpu := got.ContainerBounds.Max[corev1.ResourceCPU]; cpu.String() != "1" {
+			t.Errorf("ContainerBounds.Max.cpu = %s, want 1 (as written by guardrail a)", cpu.String())
+		}
 	}
 }
 
@@ -475,6 +500,81 @@ func TestResourceManagementSpecViolations(t *testing.T) {
 			}},
 			want: []string{"`resourceManagement.rightsizing.bounds.min.memory` must not exceed `bounds.max.memory` ('1Gi'), got '2Gi'"},
 		},
+		{
+			name: "conflicting_target_values",
+			rm: autoscaling(
+				func() autoscalingv2.MetricSpec {
+					m := cpuUtilizationMetric(60)
+					m.Resource.Target.AverageValue = ptr.To(resource.MustParse("500m"))
+					m.Resource.Target.Value = ptr.To(resource.MustParse("10"))
+					return m
+				}(),
+				func() autoscalingv2.MetricSpec {
+					m := externalMetric()
+					m.External.Target.AverageValue = ptr.To(resource.MustParse("5"))
+					return m
+				}(),
+			),
+			want: []string{
+				"`resourceManagement.autoscaling.metrics[0].resource.target.averageValue` must not be set when `type` is 'Utilization'",
+				"`resourceManagement.autoscaling.metrics[0].resource.target.value` must not be set when `type` is 'Utilization'",
+				"`resourceManagement.autoscaling.metrics[1].external.target.averageValue` must not be set when `type` is 'Value'",
+			},
+		},
+		{
+			name: "empty_metric_names",
+			rm: autoscaling(
+				func() autoscalingv2.MetricSpec {
+					m := cpuUtilizationMetric(60)
+					m.Resource.Name = ""
+					return m
+				}(),
+				autoscalingv2.MetricSpec{
+					Type: autoscalingv2.ContainerResourceMetricSourceType,
+					ContainerResource: &autoscalingv2.ContainerResourceMetricSource{
+						Target: autoscalingv2.MetricTarget{Type: autoscalingv2.UtilizationMetricType, AverageUtilization: ptr.To[int32](60)},
+					},
+				},
+				func() autoscalingv2.MetricSpec {
+					m := pods(autoscalingv2.MetricTarget{Type: autoscalingv2.AverageValueMetricType, AverageValue: ptr.To(resource.MustParse("100"))})
+					m.Pods.Metric.Name = ""
+					return m
+				}(),
+				func() autoscalingv2.MetricSpec {
+					m := externalMetric()
+					m.External.Metric.Name = ""
+					return m
+				}(),
+			),
+			want: []string{
+				"`resourceManagement.autoscaling.metrics[0].resource.name` must be set",
+				"`resourceManagement.autoscaling.metrics[1].containerResource.name` must be set",
+				"`resourceManagement.autoscaling.metrics[1].containerResource.container` must be set",
+				"`resourceManagement.autoscaling.metrics[2].pods.metric.name` must be set",
+				"`resourceManagement.autoscaling.metrics[3].external.metric.name` must be set",
+			},
+		},
+		{
+			name: "negative_bounds",
+			rm: &workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{
+				Bounds: &workloadsv1.ContainerBounds{Min: resources("-100m", "-2Gi"), Max: resources("", "-1Gi")},
+			}},
+			want: []string{
+				"`resourceManagement.rightsizing.bounds.min.cpu` must not be negative, got '-100m'",
+				"`resourceManagement.rightsizing.bounds.min.memory` must not be negative, got '-2Gi'",
+				"`resourceManagement.rightsizing.bounds.max.memory` must not be negative, got '-1Gi'",
+			},
+		},
+		{
+			name: "invalid_exclude_containers",
+			rm: &workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{
+				ExcludeContainers: []string{"istio-proxy", "*", ""},
+			}},
+			want: []string{
+				"`resourceManagement.rightsizing.excludeContainers` must only contain container names, got '*'",
+				"`resourceManagement.rightsizing.excludeContainers` must only contain container names, got ''",
+			},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -502,7 +602,7 @@ func TestResourceManagementConstraintViolations(t *testing.T) {
 				AllowedUpdateStrategies:    []workloadsv1.RightsizingUpdateStrategy{workloadsv1.RightsizingUpdateStrategyInPlacePreferred},
 				MaxReplicas:                ptr.To[int32](10),
 				AllowedAutoscalingProfiles: []workloadsv1.AutoscalingProfile{workloadsv1.AutoscalingProfileResponsive},
-				AllowedMetricTypes:         []autoscalingv2.MetricSourceType{autoscalingv2.ObjectMetricSourceType, autoscalingv2.ExternalMetricSourceType},
+				AllowedMetricTypes:         []autoscalingv2.MetricSourceType{autoscalingv2.ContainerResourceMetricSourceType, autoscalingv2.ExternalMetricSourceType},
 				ContainerBounds:            &workloadsv1.ContainerBounds{Min: resources("10m", "32Mi"), Max: resources("10m", "64Gi")},
 			},
 		},
@@ -512,14 +612,15 @@ func TestResourceManagementConstraintViolations(t *testing.T) {
 				AllowedRightsizingModes:    []workloadsv1.RightsizingMode{"Always"},
 				AllowedUpdateStrategies:    []workloadsv1.RightsizingUpdateStrategy{"Rolling"},
 				AllowedAutoscalingProfiles: []workloadsv1.AutoscalingProfile{"Eager"},
-				AllowedMetricTypes:         []autoscalingv2.MetricSourceType{"Custom"},
+				AllowedMetricTypes:         []autoscalingv2.MetricSourceType{"Custom", autoscalingv2.ObjectMetricSourceType},
 				MaxReplicas:                ptr.To[int32](0),
 			},
 			want: []string{
 				"`resourceManagement.allowedRightsizingModes` must only contain 'Off', 'Recommend', 'OnCreate', 'Auto', got 'Always'",
 				"`resourceManagement.allowedUpdateStrategies` must only contain 'InPlacePreferred', 'Recreate', got 'Rolling'",
 				"`resourceManagement.allowedAutoscalingProfiles` must only contain 'Responsive', 'Balanced', 'Conservative', got 'Eager'",
-				"`resourceManagement.allowedMetricTypes` must only contain 'Object', 'Resource', 'Pods', 'ContainerResource', 'External', got 'Custom'",
+				"`resourceManagement.allowedMetricTypes` must only contain 'Resource', 'Pods', 'ContainerResource', 'External', got 'Custom'",
+				"`resourceManagement.allowedMetricTypes` must only contain 'Resource', 'Pods', 'ContainerResource', 'External', got 'Object'",
 				"`resourceManagement.maxReplicas` must be at least 1, got 0",
 			},
 		},
@@ -527,12 +628,24 @@ func TestResourceManagementConstraintViolations(t *testing.T) {
 			name: "invalid_container_bounds",
 			c: &workloadsv1.ResourceManagementConstraints{
 				ContainerBounds: &workloadsv1.ContainerBounds{
-					Min: resources("2", ""),
-					Max: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceEphemeralStorage: resource.MustParse("1Gi")},
+					Min: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("2"),
+						corev1.ResourceMemory: resource.MustParse("-1Mi"),
+					},
+					Max: corev1.ResourceList{
+						corev1.ResourceCPU:              resource.MustParse("1"),
+						corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+						corev1.ResourceStorage:          resource.MustParse("1Gi"),
+						"hugepages-2Mi":                 resource.MustParse("1Gi"),
+					},
 				},
 			},
+			// Unsupported resources are listed in name order, so the guardrail status message is stable.
 			want: []string{
 				"`resourceManagement.containerBounds.max` must only set 'cpu' and 'memory', got 'ephemeral-storage'",
+				"`resourceManagement.containerBounds.max` must only set 'cpu' and 'memory', got 'hugepages-2Mi'",
+				"`resourceManagement.containerBounds.max` must only set 'cpu' and 'memory', got 'storage'",
+				"`resourceManagement.containerBounds.min.memory` must not be negative, got '-1Mi'",
 				"`resourceManagement.containerBounds.min.cpu` must not exceed `containerBounds.max.cpu` ('1'), got '2'",
 			},
 		},

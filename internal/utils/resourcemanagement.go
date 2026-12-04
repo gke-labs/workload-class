@@ -18,11 +18,14 @@ package utils
 
 import (
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
 )
@@ -43,7 +46,7 @@ var allowedClassMetricTypes = []autoscalingv2.MetricSourceType{
 // WorkloadClassGuardrails, with the strictest value winning for each constraint.
 type EffectiveResourceManagement struct {
 	// AllowedRightsizingModes, AllowedUpdateStrategies, AllowedAutoscalingProfiles, and AllowedMetricTypes are the
-	// intersection of the lists that guardrails set, in the order of the first guardrail that sets them. A nil
+	// intersection of the lists that guardrails set, in the order of the first guardrail (by name) that sets them. A nil
 	// list allows every value. An empty, non-nil list allows none, because guardrails set disjoint lists.
 	AllowedRightsizingModes    []workloadsv1.RightsizingMode
 	AllowedUpdateStrategies    []workloadsv1.RightsizingUpdateStrategy
@@ -66,10 +69,20 @@ type EffectiveResourceManagement struct {
 //
 // Disjoint lists, and a maximum below the matching minimum, are left in the result and reported as guardrail
 // conflicts by ResourceManagementViolations.
+//
+// Guardrails are combined in name order rather than in the order given, which comes from the informer cache and
+// can change between calls. That keeps the order of the allowed lists, and the format of equal quantities written
+// differently (such as "1" and "1000m"), stable, and with them the status messages and VerticalPodAutoscaler bounds.
 func EffectiveResourceManagementConstraints(guardrails []workloadsv1.WorkloadClassGuardrail) EffectiveResourceManagement {
-	var e EffectiveResourceManagement
+	sorted := make([]*workloadsv1.WorkloadClassGuardrail, 0, len(guardrails))
 	for i := range guardrails {
-		c := guardrails[i].Spec.Constraints.ResourceManagement
+		sorted = append(sorted, &guardrails[i])
+	}
+	slices.SortStableFunc(sorted, func(a, b *workloadsv1.WorkloadClassGuardrail) int { return strings.Compare(a.Name, b.Name) })
+
+	var e EffectiveResourceManagement
+	for _, g := range sorted {
+		c := g.Spec.Constraints.ResourceManagement
 		if c == nil {
 			continue
 		}
@@ -286,7 +299,16 @@ func ResourceManagementSpecViolations(rm *workloadsv1.ResourceManagement) []stri
 			violations = append(violations, metricViolations(i, &a.Metrics[i])...)
 		}
 	}
+	if r := rm.Rightsizing; r != nil {
+		for _, name := range r.ExcludeContainers {
+			if len(validation.IsDNS1123Label(name)) > 0 {
+				violations = append(violations, fmt.Sprintf(
+					"`resourceManagement.rightsizing.excludeContainers` must only contain container names, got '%s'", name))
+			}
+		}
+	}
 	if r := rm.Rightsizing; r != nil && r.Bounds != nil {
+		violations = append(violations, negativeQuantityViolations("resourceManagement.rightsizing.bounds", r.Bounds)...)
 		for _, name := range rightsizedResources {
 			lower, hasLower := r.Bounds.Min[name]
 			upper, hasUpper := r.Bounds.Max[name]
@@ -294,6 +316,23 @@ func ResourceManagementSpecViolations(rm *workloadsv1.ResourceManagement) []stri
 				violations = append(violations, fmt.Sprintf(
 					"`resourceManagement.rightsizing.bounds.min.%s` must not exceed `bounds.max.%s` ('%s'), got '%s'",
 					name, name, upper.String(), lower.String()))
+			}
+		}
+	}
+	return violations
+}
+
+// negativeQuantityViolations returns a description of each negative quantity in the min and max of bounds, whose
+// field path is path, sorted by resource name so that status messages are stable.
+func negativeQuantityViolations(path string, bounds *workloadsv1.ContainerBounds) []string {
+	var violations []string
+	for _, side := range []struct {
+		field  string
+		values corev1.ResourceList
+	}{{"min", bounds.Min}, {"max", bounds.Max}} {
+		for _, name := range slices.Sorted(maps.Keys(side.values)) {
+			if q := side.values[name]; q.Sign() < 0 {
+				violations = append(violations, fmt.Sprintf("`%s.%s.%s` must not be negative, got '%s'", path, side.field, name, q.String()))
 			}
 		}
 	}
@@ -327,21 +366,33 @@ func metricViolations(i int, m *autoscalingv2.MetricSpec) []string {
 		}
 	}
 
+	// names holds the identifying fields of the metric source (relative to it), which must not be empty.
+	type namedField struct{ field, value string }
 	var target autoscalingv2.MetricTarget
 	var allowedTargets []autoscalingv2.MetricTargetType
+	var names []namedField
 	switch m.Type {
 	case autoscalingv2.ResourceMetricSourceType:
 		target = m.Resource.Target
 		allowedTargets = []autoscalingv2.MetricTargetType{autoscalingv2.UtilizationMetricType, autoscalingv2.AverageValueMetricType}
+		names = []namedField{{"name", string(m.Resource.Name)}}
 	case autoscalingv2.ContainerResourceMetricSourceType:
 		target = m.ContainerResource.Target
 		allowedTargets = []autoscalingv2.MetricTargetType{autoscalingv2.UtilizationMetricType, autoscalingv2.AverageValueMetricType}
+		names = []namedField{{"name", string(m.ContainerResource.Name)}, {"container", m.ContainerResource.Container}}
 	case autoscalingv2.PodsMetricSourceType:
 		target = m.Pods.Target
 		allowedTargets = []autoscalingv2.MetricTargetType{autoscalingv2.AverageValueMetricType}
+		names = []namedField{{"metric.name", m.Pods.Metric.Name}}
 	case autoscalingv2.ExternalMetricSourceType:
 		target = m.External.Target
 		allowedTargets = []autoscalingv2.MetricTargetType{autoscalingv2.ValueMetricType, autoscalingv2.AverageValueMetricType}
+		names = []namedField{{"metric.name", m.External.Metric.Name}}
+	}
+	for _, n := range names {
+		if n.value == "" {
+			violations = append(violations, fmt.Sprintf("`%s.%s.%s` must be set", path, field, n.field))
+		}
 	}
 	targetPath := fmt.Sprintf("%s.%s.target", path, field)
 	if !slices.Contains(allowedTargets, target.Type) {
@@ -360,6 +411,22 @@ func metricViolations(i int, m *autoscalingv2.MetricSpec) []string {
 	case autoscalingv2.ValueMetricType:
 		if target.Value == nil || target.Value.Sign() <= 0 {
 			violations = append(violations, fmt.Sprintf("`%s.value` must be greater than 0 when `type` is '%s'", targetPath, target.Type))
+		}
+	}
+	// Only the value field of the target type may be set. The HorizontalPodAutoscaler validation rejects, for
+	// example, both averageUtilization and averageValue on a Resource metric, or both value and averageValue on an
+	// External metric; the other values are ignored, so a stray value is most likely a mistake.
+	for _, v := range []struct {
+		field      string
+		targetType autoscalingv2.MetricTargetType
+		set        bool
+	}{
+		{"averageUtilization", autoscalingv2.UtilizationMetricType, target.AverageUtilization != nil},
+		{"averageValue", autoscalingv2.AverageValueMetricType, target.AverageValue != nil},
+		{"value", autoscalingv2.ValueMetricType, target.Value != nil},
+	} {
+		if v.set && v.targetType != target.Type {
+			violations = append(violations, fmt.Sprintf("`%s.%s` must not be set when `type` is '%s'", targetPath, v.field, target.Type))
 		}
 	}
 	return violations
@@ -399,8 +466,7 @@ func ResourceManagementConstraintViolations(c *workloadsv1.ResourceManagementCon
 	violations = append(violations, enumViolations("allowedAutoscalingProfiles", c.AllowedAutoscalingProfiles, []workloadsv1.AutoscalingProfile{
 		workloadsv1.AutoscalingProfileResponsive, workloadsv1.AutoscalingProfileBalanced, workloadsv1.AutoscalingProfileConservative,
 	})...)
-	violations = append(violations, enumViolations("allowedMetricTypes", c.AllowedMetricTypes,
-		append([]autoscalingv2.MetricSourceType{autoscalingv2.ObjectMetricSourceType}, allowedClassMetricTypes...))...)
+	violations = append(violations, enumViolations("allowedMetricTypes", c.AllowedMetricTypes, allowedClassMetricTypes)...)
 	if c.MaxReplicas != nil && *c.MaxReplicas < 1 {
 		violations = append(violations, fmt.Sprintf("`resourceManagement.maxReplicas` must be at least 1, got %d", *c.MaxReplicas))
 	}
@@ -409,13 +475,15 @@ func ResourceManagementConstraintViolations(c *workloadsv1.ResourceManagementCon
 			field  string
 			values corev1.ResourceList
 		}{{"min", b.Min}, {"max", b.Max}} {
-			for name := range side.values {
+			// Sorted, so that the guardrail status message is stable.
+			for _, name := range slices.Sorted(maps.Keys(side.values)) {
 				if !slices.Contains(rightsizedResources, name) {
 					violations = append(violations, fmt.Sprintf(
 						"`resourceManagement.containerBounds.%s` must only set 'cpu' and 'memory', got '%s'", side.field, name))
 				}
 			}
 		}
+		violations = append(violations, negativeQuantityViolations("resourceManagement.containerBounds", b)...)
 		for _, name := range rightsizedResources {
 			lower, hasLower := b.Min[name]
 			upper, hasUpper := b.Max[name]
