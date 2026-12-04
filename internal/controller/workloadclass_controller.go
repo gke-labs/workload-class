@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -119,7 +120,7 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// CreationTimestamp before calculating readiness. Requiring every active governed Pod to be
 	// newer than the current baseline prevents a single-Pod eviction during an Overdue drain or
 	// upgrade from resetting Overdue and closing the remaining Pods' Per-Pod PDBs.
-	nextLastDisruption, err := r.nextLastDisruptionTime(ctx, wc, &disruptionCond)
+	nextLastDisruption, matchedPods, hasMatchedPods, err := r.nextLastDisruptionTime(ctx, wc, &disruptionCond)
 	if err != nil {
 		log.Error(err, "Failed to list governed Pods for LastDisruptionTime calculation")
 		return ctrl.Result{}, err
@@ -133,7 +134,7 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if utils.HasGuardrailEmergencyOverride(guardrails.Items) {
 		readiness = workloadsv1.ReadinessReady
 	} else {
-		readiness, nextReconcile, err = r.calculateReadiness(ctx, wc)
+		readiness, nextReconcile, err = r.calculateReadinessWithPods(ctx, wc, matchedPods, hasMatchedPods)
 		if err != nil {
 			log.Error(err, "Failed to calculate readiness")
 			return ctrl.Result{}, err
@@ -151,9 +152,11 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// (e.g., PlacementPluginAttached, InFallback) are preserved rather than clobbered or failing with 409.
 	// If the spec generation changed concurrently, skip writing stale status and let the spec-change event requeue.
 	staleGeneration := false
+	becameOverdue := false
 	becameShadowed := false
 	expectedGeneration := wc.Generation
 	if err := utils.UpdateWorkloadClassStatus(ctx, r.Client, r.APIReader, wc, func(latest *workloadsv1.WorkloadClass) bool {
+		becameOverdue = false
 		becameShadowed = false
 		if latest.Generation != expectedGeneration {
 			staleGeneration = true
@@ -180,6 +183,9 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		becameShadowed = shadowed
 		changed = applyMonotonicLastDisruptionTime(latest, nextLastDisruption) || changed
 		if latest.Status.MaintenanceReadiness != readiness {
+			if latest.Status.MaintenanceReadiness != workloadsv1.ReadinessOverdue && readiness == workloadsv1.ReadinessOverdue {
+				becameOverdue = true
+			}
 			latest.Status.MaintenanceReadiness = readiness
 			log.Info(fmt.Sprintf("Workload is now %s for maintenance", readiness))
 			changed = true
@@ -192,6 +198,7 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		log.V(1).Info("WorkloadClass spec generation changed concurrently, skipping stale status update", "generation", expectedGeneration)
 		return ctrl.Result{}, nil
 	}
+	r.recordOverdueWarning(wc, becameOverdue)
 	r.recordShadowedWarning(wc, snap, becameShadowed)
 
 	// 4. Reconcile the Per-Pod PDBs, applying any leases requested by the disruption webhook.
@@ -246,6 +253,20 @@ type podGovernanceSnapshot struct {
 	pdbListErr      error
 	matchedCond     metav1.Condition
 	shadowedCond    metav1.Condition
+}
+
+func (r *WorkloadClassReconciler) recordOverdueWarning(wc *workloadsv1.WorkloadClass, becameOverdue bool) {
+	if r.Recorder == nil || !becameOverdue {
+		return
+	}
+	r.Recorder.Eventf(
+		wc,
+		nil,
+		corev1.EventTypeWarning,
+		"OverdueForMaintenance",
+		"Reconciling MaintenanceReadiness",
+		"WorkloadClass exceeded maxNonDisruptionDurationDays; opening managed PodDisruptionBudgets for maintenance",
+	)
 }
 
 func (r *WorkloadClassReconciler) recordShadowedWarning(wc *workloadsv1.WorkloadClass, snap podGovernanceSnapshot, becameShadowed bool) {
@@ -1096,6 +1117,10 @@ func protectsPods(reason string, hasGuardrails bool) bool {
 }
 
 func (r *WorkloadClassReconciler) calculateReadiness(ctx context.Context, wc *workloadsv1.WorkloadClass) (workloadsv1.MaintenanceReadiness, time.Duration, error) {
+	return r.calculateReadinessWithPods(ctx, wc, nil, false)
+}
+
+func (r *WorkloadClassReconciler) calculateReadinessWithPods(ctx context.Context, wc *workloadsv1.WorkloadClass, matchedPods []corev1.Pod, hasMatchedPods bool) (workloadsv1.MaintenanceReadiness, time.Duration, error) {
 	log := logf.FromContext(ctx)
 	now := time.Now().UTC()
 
@@ -1105,7 +1130,8 @@ func (r *WorkloadClassReconciler) calculateReadiness(ctx context.Context, wc *wo
 	}
 
 	// 2. Check Overdue (Maximum Protected Duration)
-	if overdue(wc, now) {
+	isOverdue, untilOverdue := timeUntilOverdue(wc, now)
+	if isOverdue {
 		log.Info(fmt.Sprintf("Time since last disruption for WorkloadClass %s/%s exceeds MaxNonDisruptionDurationDays. WorkloadClass is overdue for maintenance", wc.Namespace, wc.Name))
 		return workloadsv1.ReadinessOverdue, 0, nil
 	}
@@ -1113,13 +1139,16 @@ func (r *WorkloadClassReconciler) calculateReadiness(ctx context.Context, wc *wo
 	// 3. Check Temporal Windows
 	inWindow, nextWindow := utils.IsTimeInWindows(ctx, now, wc.Spec.DisruptionPolicy.AllowedDisruptionWindows)
 	if !inWindow {
-		return workloadsv1.ReadinessNotReady, nextWindow, nil
+		return workloadsv1.ReadinessNotReady, minPositiveDuration(nextWindow, untilOverdue), nil
 	}
 
-	// Get pods for the next two checks
-	matchedPods, err := r.matchedWorkloadPods(ctx, wc)
-	if err != nil {
-		return workloadsv1.ReadinessNotReady, 0, err
+	// Get pods for the next two checks when not already loaded during LastDisruptionTime derivation.
+	if !hasMatchedPods {
+		var err error
+		matchedPods, err = r.matchedWorkloadPods(ctx, wc)
+		if err != nil {
+			return workloadsv1.ReadinessNotReady, 0, err
+		}
 	}
 
 	// 4. Check Pod Ages (Min Initial Run). In Group mode, pod-age gating is evaluated per gang inside
@@ -1132,7 +1161,7 @@ func (r *WorkloadClassReconciler) calculateReadiness(ctx context.Context, wc *wo
 			}
 			if now.Sub(pod.CreationTimestamp.Time) < minRunDuration {
 				// Pod hasn't run long enough
-				return workloadsv1.ReadinessNotReady, minRunDuration - now.Sub(pod.CreationTimestamp.Time), nil
+				return workloadsv1.ReadinessNotReady, minPositiveDuration(minRunDuration-now.Sub(pod.CreationTimestamp.Time), untilOverdue), nil
 			}
 		}
 	}
@@ -1148,11 +1177,11 @@ func (r *WorkloadClassReconciler) calculateReadiness(ctx context.Context, wc *wo
 
 		if !gracePeriodsPassed {
 			// Grace periods have not passed
-			return workloadsv1.ReadinessNotReady, maxTimeForGracePeriod, nil
+			return workloadsv1.ReadinessNotReady, minPositiveDuration(maxTimeForGracePeriod, untilOverdue), nil
 		}
 	}
 
-	return workloadsv1.ReadinessReady, nextWindow, nil
+	return workloadsv1.ReadinessReady, minPositiveDuration(nextWindow, untilOverdue), nil
 }
 
 // matchedWorkloadPods returns all non-terminal Pods in wc's namespace whose best-match
@@ -1239,21 +1268,22 @@ func deriveLastDisruptionTime(wc *workloadsv1.WorkloadClass, pods []corev1.Pod) 
 
 // nextLastDisruptionTime advances wc.Status.LastDisruptionTime in memory when the oldest active
 // governed Pod's CreationTimestamp is strictly after the current baseline, returning the new
-// timestamp so it can also be persisted inside UpdateWorkloadClassStatus.
-func (r *WorkloadClassReconciler) nextLastDisruptionTime(ctx context.Context, wc *workloadsv1.WorkloadClass, disruptionCond *metav1.Condition) (*metav1.Time, error) {
+// timestamp (if advanced) along with the fetched matched Pods and whether they were loaded so
+// calculateReadinessWithPods can reuse them without re-listing.
+func (r *WorkloadClassReconciler) nextLastDisruptionTime(ctx context.Context, wc *workloadsv1.WorkloadClass, disruptionCond *metav1.Condition) (*metav1.Time, []corev1.Pod, bool, error) {
 	if !utils.IsValidated(disruptionCond) {
-		return nil, nil
+		return nil, nil, false, nil
 	}
 	matchedPods, err := r.matchedWorkloadPods(ctx, wc)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	next, ok := deriveLastDisruptionTime(wc, matchedPods)
 	if !ok {
-		return nil, nil
+		return nil, matchedPods, true, nil
 	}
 	wc.Status.LastDisruptionTime = next
-	return next, nil
+	return next, matchedPods, true, nil
 }
 
 // applyMonotonicLastDisruptionTime sets wc.Status.LastDisruptionTime to next only if next is
@@ -1331,20 +1361,32 @@ func addPlacementViolation(validation, placement *metav1.Condition) {
 	validation.LastTransitionTime = metav1.Now()
 }
 
+// timeUntilOverdue evaluates whether the WorkloadClass has exceeded its configured
+// maxNonDisruptionDurationDays without disruption and, if not, returns how long
+// remains until it becomes overdue. An unset (0) or negative value places no upper
+// bound and returns (false, 0).
+func timeUntilOverdue(wc *workloadsv1.WorkloadClass, now time.Time) (bool, time.Duration) {
+	if wc == nil || wc.Spec.DisruptionPolicy.MaxNonDisruptionDurationDays <= 0 {
+		return false, 0
+	}
+	maxDuration := time.Duration(wc.Spec.DisruptionPolicy.MaxNonDisruptionDurationDays) * 24 * time.Hour
+	anchor := wc.CreationTimestamp.Time
+	if wc.Status.LastDisruptionTime != nil {
+		anchor = wc.Status.LastDisruptionTime.Time
+	}
+	elapsed := now.Sub(anchor)
+	if elapsed >= maxDuration {
+		return true, 0
+	}
+	return false, maxDuration - elapsed
+}
+
 func overdue(wc *workloadsv1.WorkloadClass, now time.Time) bool {
 	if wc == nil {
 		return false
 	}
-	if wc.Spec.DisruptionPolicy.MaxNonDisruptionDurationDays > 0 {
-		maxDuration := time.Duration(wc.Spec.DisruptionPolicy.MaxNonDisruptionDurationDays) * 24 * time.Hour
-		if wc.Status.LastDisruptionTime != nil {
-			return now.Sub(wc.Status.LastDisruptionTime.Time) > maxDuration
-		}
-		return now.Sub(wc.CreationTimestamp.Time) > maxDuration
-	}
-	// An unset (0) MaxNonDisruptionDurationDays places no upper bound on how long the workload may remain
-	// undisrupted, so it is never overdue and defers to AllowedDisruptionWindows and lifecycle checks.
-	return false
+	isOverdue, _ := timeUntilOverdue(wc, now)
+	return isOverdue
 }
 
 func evaluatePodGracePeriod(wc *workloadsv1.WorkloadClass, pod *corev1.Pod, now time.Time, gracePeriodsPassed bool, maxDuration time.Duration) (bool, time.Duration) {
@@ -1483,11 +1525,25 @@ func truncateMessage(msg string, maxLen int) string {
 	return msg[:cut] + ellipsis
 }
 
+const (
+	podNamespaceEnvVar      = "POD_NAMESPACE"
+	defaultManagerNamespace = "workload-class-system"
+)
+
+// excludedManagerNamespace returns the controller manager's own namespace from POD_NAMESPACE
+// (populated via the Kubernetes downward API), falling back to workload-class-system when unset.
+func excludedManagerNamespace() string {
+	if ns := strings.TrimSpace(os.Getenv(podNamespaceEnvVar)); ns != "" {
+		return ns
+	}
+	return defaultManagerNamespace
+}
+
 // isExcludedSystemNamespace reports whether ns is excluded from the disruption validating webhook's
 // namespaceSelector so evicting control-plane pods cannot deadlock node drains.
 func isExcludedSystemNamespace(ns string) bool {
 	switch ns {
-	case "kube-system", "cert-manager", "workload-class-system":
+	case "kube-system", "cert-manager", excludedManagerNamespace():
 		return true
 	default:
 		return false

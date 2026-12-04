@@ -410,6 +410,67 @@ var _ = Describe("WorkloadClass Controller", func() {
 				}
 				return updatedWC.Status.MaintenanceReadiness == workloadsv1.ReadinessOverdue
 			}, "10s", "1s").Should(BeTrue())
+
+			By("Verifying an OverdueForMaintenance Warning event was recorded")
+			Eventually(fakeRecorder.Events).Should(Receive(ContainSubstring("OverdueForMaintenance")))
+		})
+
+		It("should requeue at the overdue deadline when it arrives before the next window", func() {
+			notToday := time.Now().AddDate(0, 0, 3).Weekday().String()
+
+			By("Configuring a window 3 days away and a 1-day maxNonDisruptionDurationDays nearly elapsed")
+			wc := &workloadsv1.WorkloadClass{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, wc)).To(Succeed())
+			wc.Spec.DisruptionPolicy.AllowedDisruptionWindows = []workloadsv1.DisruptionWindow{
+				{Name: "later", DaysOfWeek: []string{notToday}, StartTime: "10:00", EndTime: "12:00"},
+			}
+			wc.Spec.DisruptionPolicy.MaxNonDisruptionDurationDays = 1
+			Expect(k8sClient.Update(ctx, wc)).To(Succeed())
+
+			Expect(k8sClient.Get(ctx, typeNamespacedName, wc)).To(Succeed())
+			// 23h55m ago => ~5m until 24h overdue deadline, well before the window 3 days away.
+			wc.Status.LastDisruptionTime = &metav1.Time{Time: time.Now().Add(-23*time.Hour - 55*time.Minute)}
+			Expect(k8sClient.Status().Update(ctx, wc)).To(Succeed())
+
+			By("Reconciling")
+			res, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+			Expect(res.RequeueAfter).To(BeNumerically("<=", 10*time.Minute))
+		})
+
+		It("should not be overdue and should not emit an event when maxNonDisruptionDurationDays is unset outside a window", func() {
+			notToday := time.Now().UTC().AddDate(0, 0, 3).Weekday().String()
+
+			By("configuring a future disruption window and leaving maxNonDisruptionDurationDays unset (0)")
+			wc := &workloadsv1.WorkloadClass{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, wc)).To(Succeed())
+			wc.Spec.DisruptionPolicy.AllowedDisruptionWindows = []workloadsv1.DisruptionWindow{
+				{Name: "later", DaysOfWeek: []string{notToday}, StartTime: "10:00", EndTime: "12:00"},
+			}
+			wc.Spec.DisruptionPolicy.MaxNonDisruptionDurationDays = 0
+			Expect(k8sClient.Update(ctx, wc)).To(Succeed())
+
+			Expect(k8sClient.Get(ctx, typeNamespacedName, wc)).To(Succeed())
+			wc.Status.LastDisruptionTime = &metav1.Time{Time: time.Now().UTC().AddDate(-1, 0, 0)}
+			Expect(k8sClient.Status().Update(ctx, wc)).To(Succeed())
+
+			// Drain any prior events before reconciling.
+			for len(fakeRecorder.Events) > 0 {
+				<-fakeRecorder.Events
+			}
+
+			By("Reconciling")
+			res, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+
+			updatedWC := &workloadsv1.WorkloadClass{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updatedWC)).To(Succeed())
+			Expect(updatedWC.Status.MaintenanceReadiness).To(Equal(workloadsv1.ReadinessNotReady))
+
+			By("Verifying no OverdueForMaintenance event was emitted")
+			Consistently(fakeRecorder.Events, "200ms", "50ms").ShouldNot(Receive(ContainSubstring("OverdueForMaintenance")))
 		})
 
 		It("should not be ready if not within allowed disruption window", func() {
@@ -1336,6 +1397,54 @@ func TestCalculateReadiness_UnsetMaxNonDisruptionDurationRespectsWindow(t *testi
 	}
 }
 
+func TestTimeUntilOverdue(t *testing.T) {
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+
+	if isOverdue, rem := timeUntilOverdue(nil, now); isOverdue || rem != 0 {
+		t.Errorf("timeUntilOverdue(nil) = (%v, %v), want (false, 0)", isOverdue, rem)
+	}
+
+	wcUnset := &workloadsv1.WorkloadClass{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Time{Time: now.AddDate(-1, 0, 0)}},
+		Status: workloadsv1.WorkloadClassStatus{
+			LastDisruptionTime: &metav1.Time{Time: now.AddDate(-1, 0, 0)},
+		},
+	}
+	if isOverdue, rem := timeUntilOverdue(wcUnset, now); isOverdue || rem != 0 {
+		t.Errorf("timeUntilOverdue(unset) = (%v, %v), want (false, 0)", isOverdue, rem)
+	}
+
+	wcWithin := &workloadsv1.WorkloadClass{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Time{Time: now.Add(-48 * time.Hour)}},
+		Spec: workloadsv1.WorkloadClassSpec{
+			DisruptionPolicy: workloadsv1.DisruptionPolicy{MaxNonDisruptionDurationDays: 3},
+		},
+	}
+	if isOverdue, rem := timeUntilOverdue(wcWithin, now); isOverdue || rem != 24*time.Hour {
+		t.Errorf("timeUntilOverdue(within) = (%v, %v), want (false, 24h)", isOverdue, rem)
+	}
+
+	wcPast := &workloadsv1.WorkloadClass{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Time{Time: now.Add(-48 * time.Hour)}},
+		Spec: workloadsv1.WorkloadClassSpec{
+			DisruptionPolicy: workloadsv1.DisruptionPolicy{MaxNonDisruptionDurationDays: 1},
+		},
+	}
+	if isOverdue, rem := timeUntilOverdue(wcPast, now); !isOverdue || rem != 0 {
+		t.Errorf("timeUntilOverdue(past) = (%v, %v), want (true, 0)", isOverdue, rem)
+	}
+
+	wcBoundary := &workloadsv1.WorkloadClass{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Time{Time: now.Add(-24 * time.Hour)}},
+		Spec: workloadsv1.WorkloadClassSpec{
+			DisruptionPolicy: workloadsv1.DisruptionPolicy{MaxNonDisruptionDurationDays: 1},
+		},
+	}
+	if isOverdue, rem := timeUntilOverdue(wcBoundary, now); !isOverdue || rem != 0 {
+		t.Errorf("timeUntilOverdue(boundary) = (%v, %v), want (true, 0)", isOverdue, rem)
+	}
+}
+
 func TestGracePeriodPassed(t *testing.T) {
 	now := time.Now()
 	wc := &workloadsv1.WorkloadClass{
@@ -2025,6 +2134,93 @@ func TestCalculateReadinessBestMatchAndTerminalPods(t *testing.T) {
 	}
 	if readiness != workloadsv1.ReadinessReady {
 		t.Errorf("calculateReadiness() = %v, want %v (young canary and succeeded Pods should not block generalWC)", readiness, workloadsv1.ReadinessReady)
+	}
+}
+
+type podListCountingClient struct {
+	client.Client
+	podLists int
+}
+
+func (c *podListCountingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.PodList); ok {
+		c.podLists++
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func TestCalculateReadinessWithPods_ReusesPreloadedPods(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme(corev1) error = %v", err)
+	}
+	if err := workloadsv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme(workloadsv1) error = %v", err)
+	}
+
+	now := time.Now().UTC()
+	today := now.Weekday().String()
+	wc := &workloadsv1.WorkloadClass{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "app-wc",
+			Namespace:         "default",
+			CreationTimestamp: metav1.NewTime(now.Add(-48 * time.Hour)),
+		},
+		Spec: workloadsv1.WorkloadClassSpec{
+			PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			DisruptionPolicy: workloadsv1.DisruptionPolicy{
+				MinInitialRunDurationDays: 1,
+				AllowedDisruptionWindows: []workloadsv1.DisruptionWindow{
+					{Name: "today", DaysOfWeek: []string{today}, StartTime: "00:00", EndTime: "23:59", TimeZone: "UTC"},
+				},
+			},
+		},
+	}
+	youngPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "web-0",
+			Namespace:         "default",
+			Labels:            map[string]string{"app": "web"},
+			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	counter := &podListCountingClient{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
+			wc, youngPod,
+		).Build(),
+	}
+	r := &WorkloadClassReconciler{Client: counter, Scheme: scheme}
+
+	// Unvalidated condition skips Pod listing and reports hasMatchedPods=false.
+	invalidCond := metav1.Condition{Type: workloadsv1.ConditionTypeDisruptionValidated, Status: metav1.ConditionFalse, Reason: workloadsv1.ReasonValidationFailed}
+	if _, _, loaded, err := r.nextLastDisruptionTime(t.Context(), wc.DeepCopy(), &invalidCond); err != nil || loaded || counter.podLists != 0 {
+		t.Fatalf("unvalidated nextLastDisruptionTime() = (loaded=%v, podLists=%d, err=%v), want (false, 0, nil)", loaded, counter.podLists, err)
+	}
+
+	// Validated condition loads matched Pods once; passing them to calculateReadinessWithPods avoids a second list.
+	validCond := metav1.Condition{Type: workloadsv1.ConditionTypeDisruptionValidated, Status: metav1.ConditionTrue, Reason: workloadsv1.ReasonValidationPassed}
+	wcCopy := wc.DeepCopy()
+	_, matched, loaded, err := r.nextLastDisruptionTime(t.Context(), wcCopy, &validCond)
+	if err != nil || !loaded || counter.podLists != 1 {
+		t.Fatalf("validated nextLastDisruptionTime() = (loaded=%v, podLists=%d, err=%v), want (true, 1, nil)", loaded, counter.podLists, err)
+	}
+	readiness, _, err := r.calculateReadinessWithPods(t.Context(), wcCopy, matched, loaded)
+	if err != nil || readiness != workloadsv1.ReadinessNotReady || counter.podLists != 1 {
+		t.Fatalf("calculateReadinessWithPods(preloaded) = (%v, podLists=%d, err=%v), want (NotReady, 1, nil)", readiness, counter.podLists, err)
+	}
+
+	// Preloaded empty slice also skips re-listing.
+	readiness, _, err = r.calculateReadinessWithPods(t.Context(), wc.DeepCopy(), nil, true)
+	if err != nil || readiness != workloadsv1.ReadinessReady || counter.podLists != 1 {
+		t.Fatalf("calculateReadinessWithPods(empty preloaded) = (%v, podLists=%d, err=%v), want (Ready, 1, nil)", readiness, counter.podLists, err)
+	}
+
+	// When hasMatchedPods=false, calculateReadinessWithPods falls back to listing Pods.
+	readiness, _, err = r.calculateReadinessWithPods(t.Context(), wc.DeepCopy(), nil, false)
+	if err != nil || readiness != workloadsv1.ReadinessNotReady || counter.podLists != 2 {
+		t.Fatalf("calculateReadinessWithPods(not preloaded) = (%v, podLists=%d, err=%v), want (NotReady, 2, nil)", readiness, counter.podLists, err)
 	}
 }
 
@@ -3082,18 +3278,45 @@ func TestApplyMonotonicLastDisruptionTime(t *testing.T) {
 }
 
 func TestValidateSpec_ExcludedSystemNamespaces(t *testing.T) {
-	for _, ns := range []string{"kube-system", "cert-manager", "workload-class-system"} {
-		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+	t.Run("default_manager_namespace_when_env_unset", func(t *testing.T) {
+		t.Setenv(podNamespaceEnvVar, "")
+		for _, ns := range []string{"kube-system", "cert-manager", "workload-class-system"} {
+			wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+			if got := validateSpec(wc); len(got) == 0 {
+				t.Errorf("validateSpec(namespace=%q) returned no violation, want excluded-namespace violation", ns)
+			}
+		}
+		for _, ns := range []string{"", "default", "sample", "custom-release-ns"} {
+			wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+			if got := validateSpec(wc); len(got) != 0 {
+				t.Errorf("validateSpec(namespace=%q) = %v, want no violation", ns, got)
+			}
+		}
+	})
+
+	t.Run("custom_manager_namespace_from_POD_NAMESPACE", func(t *testing.T) {
+		t.Setenv(podNamespaceEnvVar, "custom-release-ns")
+		for _, ns := range []string{"kube-system", "cert-manager", "custom-release-ns"} {
+			wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+			if got := validateSpec(wc); len(got) == 0 {
+				t.Errorf("validateSpec(namespace=%q) returned no violation, want excluded-namespace violation", ns)
+			}
+		}
+		for _, ns := range []string{"", "default", "workload-class-system"} {
+			wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
+			if got := validateSpec(wc); len(got) != 0 {
+				t.Errorf("validateSpec(namespace=%q) = %v, want no violation", ns, got)
+			}
+		}
+	})
+
+	t.Run("whitespace_POD_NAMESPACE_falls_back_to_default", func(t *testing.T) {
+		t.Setenv(podNamespaceEnvVar, "   ")
+		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: "workload-class-system"}}
 		if got := validateSpec(wc); len(got) == 0 {
-			t.Errorf("validateSpec(namespace=%q) returned no violation, want excluded-namespace violation", ns)
+			t.Errorf("validateSpec(namespace=%q) returned no violation, want default fallback exclusion", wc.Namespace)
 		}
-	}
-	for _, ns := range []string{"", "default", "sample"} {
-		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "test-wc", Namespace: ns}}
-		if got := validateSpec(wc); len(got) != 0 {
-			t.Errorf("validateSpec(namespace=%q) = %v, want no violation", ns, got)
-		}
-	}
+	})
 }
 
 func assertNoPodMatchedByMultiplePDBs(t *testing.T, cl client.Reader) {
