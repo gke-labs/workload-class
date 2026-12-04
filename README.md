@@ -476,8 +476,8 @@ The Pod's existing required node affinity is preserved: the webhook ANDs its ter
 kubectl get workloadclass -n sample
 ```
 ```
-NAME               MAINTENANCE   CAPACITY   SPOTRATIO   PROFILE        VALIDATED   AUTOSCALING   AGE
-checkout-service   NotReady      Spot       80%         gke-t2d-spot   True        <none>        5m
+NAME               MAINTENANCE   CAPACITY   SPOTRATIO   PROFILE        VALIDATED   RESOURCEMGMT   AGE
+checkout-service   NotReady      Spot       80%         gke-t2d-spot   True        <none>         5m
 ```
 
 | Condition | Meaning |
@@ -570,7 +570,7 @@ spec:
 | `allowedUpdateStrategies` | Update strategies that classes may use with the `Auto` mode. `InPlacePreferred` alone can still recreate a Pod. |
 | `maxReplicas` | Upper limit on any class's `autoscaling.replicas.max`. |
 | `allowedAutoscalingProfiles` | Autoscaling profiles that classes may use. |
-| `allowedMetricTypes` | HPA metric types that classes may use, for example no `External`. |
+| `allowedMetricTypes` | HPA metric types that classes may use (`Resource`, `Pods`, `ContainerResource`, `External`), for example no `External`. `Object` isn't accepted, because classes never allow `Object` metrics. |
 | `containerBounds.min`, `containerBounds.max` | Widest per-container range that rightsizing may use. A class's `bounds` must sit inside it, and it applies where a class sets none. |
 
 When several guardrails exist, the strictest value wins: the allowed lists are intersected, the lowest `maxReplicas` applies, and `containerBounds` keeps, per resource, the highest minimum and the lowest maximum. Lists that don't overlap, or a maximum below the matching minimum, are reported as a guardrail conflict on the classes that use them. Constraints only apply to the parts of `resourceManagement` that a class uses: `allowedUpdateStrategies` only applies in `Auto` mode, and `containerBounds` doesn't apply in `Off` mode.
@@ -624,12 +624,12 @@ Fields under `spec.resourceManagement.rightsizing`:
 | `mode` | `Recommend` | `Off`: no rightsizing. `Recommend`: recommendations only. `OnCreate`: apply sizes only when Pods are created. `Auto`: also apply sizes to running Pods. |
 | `resources` | `[cpu, memory]` | Resources to rightsize: `cpu`, `memory`, or both. |
 | `updateStrategy` | `InPlacePreferred` | How `Auto` applies a new size to a running Pod. `InPlacePreferred` resizes the Pod in place when it can, and recreates it when it can't. `Recreate` always recreates it. |
-| `excludeContainers` | None | Containers that rightsizing leaves alone, such as sidecars. |
+| `excludeContainers` | None | Names of the containers that rightsizing leaves alone, such as sidecars. Each entry must be a container name, so `"*"` isn't accepted. |
 | `bounds.min`, `bounds.max` | Guardrail `containerBounds` | Per-container floor and ceiling for the `cpu` and `memory` sizes that rightsizing sets. |
 
 > **NOTE:** Quote `"Off"` in YAML (`mode: "Off"`). Unquoted, YAML reads `Off` as the boolean `false`, which the API server rejects.
 
-The CRD schema rejects malformed specs, such as `replicas.min` above `replicas.max`, an `Object` metric, or a `bounds.min` above the matching `bounds.max`.
+The CRD schema rejects malformed specs, such as `replicas.min` above `replicas.max`, an `Object` metric, a negative `bounds` quantity, or a `bounds.min` above the matching `bounds.max`.
 
 ### Autoscaling Profiles
 
@@ -645,7 +645,7 @@ Each profile maps to a fixed HPA `behavior`. `Balanced` is the upstream HPA defa
 
 | `rightsizing` | VPA `updatePolicy.updateMode` |
 | --- | --- |
-| `mode: Off` | No VPA. Any managed VPA is deleted. |
+| `mode: "Off"` | No VPA. Any managed VPA is deleted. |
 | `mode: Recommend` (default) | `Off`: VPA only writes recommendations to its status. |
 | `mode: OnCreate` | `Initial` |
 | `mode: Auto`, `updateStrategy: InPlacePreferred` | `InPlaceOrRecreate`, or `Recreate` on a VPA that doesn't support it |
@@ -703,13 +703,13 @@ With Helm, add the flags to `manager.args` in the chart values.
 kubectl get workloadclass -n shop
 ```
 ```
-NAME           MAINTENANCE   CAPACITY   SPOTRATIO   PROFILE   VALIDATED   AUTOSCALING   AGE
-web-services   Ready         <none>     <none>      <none>    True        True          5m
+NAME           MAINTENANCE   CAPACITY   SPOTRATIO   PROFILE   VALIDATED   RESOURCEMGMT   AGE
+web-services   Ready         <none>     <none>      <none>    True        True           5m
 ```
 
 | Signal | Where | Meaning |
 | --- | --- | --- |
-| `ResourceManagementValidated` | WorkloadClass condition (`AUTOSCALING` column) | `resourceManagement` passed spec and guardrail validation. Set only when `resourceManagement` is configured. |
+| `ResourceManagementValidated` | WorkloadClass condition (`RESOURCEMGMT` column) | `resourceManagement` passed spec and guardrail validation. Set only when `resourceManagement` is configured. |
 | `AutoscalerApplied` | Workload event | The controller created or updated a managed HPA or VPA. |
 | `UserAutoscalerPresent` | Workload event | A user-created HPA or VPA targets the workload, so the controller doesn't create one. |
 | `RightsizingSkipped` | WorkloadClass event | No resource is left to rightsize, because autoscaling targets their utilization. |
