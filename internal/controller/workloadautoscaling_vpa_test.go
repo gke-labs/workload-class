@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"testing"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -29,7 +31,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	vpav1 "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
@@ -137,6 +141,18 @@ var _ = Describe("WorkloadAutoscaling Controller rightsizing", func() {
 		Entry("Auto with Recreate", workloadsv1.Rightsizing{Mode: workloadsv1.RightsizingModeAuto, UpdateStrategy: workloadsv1.RightsizingUpdateStrategyRecreate},
 			vpaCaps, vpav1.UpdateModeRecreate, ""),
 	)
+
+	It("records InPlaceUnsupported only when it writes the VerticalPodAutoscaler", func() {
+		createValidWorkloadClass(&workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{Mode: workloadsv1.RightsizingModeAuto}})
+		createDeployment()
+		r := newReconciler(utils.AutoscalerCapabilities{VPAInstalled: true})
+		reconcileWeb(r)
+		Eventually(recorder.Events).Should(Receive(ContainSubstring(EventReasonInPlaceUnsupported)))
+
+		By("reconciling again without changes")
+		reconcileWeb(r)
+		Consistently(recorder.Events, "200ms").ShouldNot(Receive(ContainSubstring(EventReasonInPlaceUnsupported)))
+	})
 
 	It("creates no VerticalPodAutoscaler in Off mode, and deletes the managed one when the mode changes to Off", func() {
 		wc := createValidWorkloadClass(&workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{}})
@@ -266,3 +282,76 @@ var _ = Describe("WorkloadAutoscaling Controller rightsizing", func() {
 		Expect(k8sClient.Get(ctx, vpaKey(), &autoscalingv2.HorizontalPodAutoscaler{})).To(Succeed(), "autoscaling still works")
 	})
 })
+
+func TestUserVPAPredicate(t *testing.T) {
+	p := userAutoscalerPredicate(vpaTargetRef)
+	user := &vpav1.VerticalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Name: "web"},
+		Spec: vpav1.VerticalPodAutoscalerSpec{
+			TargetRef: &autoscalingv1.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "web"},
+		},
+	}
+	withStatus := user.DeepCopy()
+	withStatus.Status.Recommendation = &vpav1.RecommendedPodResources{}
+	if p.Update(event.UpdateEvent{ObjectOld: user, ObjectNew: withStatus}) {
+		t.Errorf("Update() = true for a recommendation update, want false")
+	}
+	retargeted := user.DeepCopy()
+	retargeted.Spec.TargetRef.Name = "api"
+	if !p.Update(event.UpdateEvent{ObjectOld: user, ObjectNew: retargeted}) {
+		t.Errorf("Update() = false for a retargeted VerticalPodAutoscaler, want true")
+	}
+	managed := user.DeepCopy()
+	managed.Labels = utils.ManagedAutoscalerLabels("web")
+	if !p.Update(event.UpdateEvent{ObjectOld: user, ObjectNew: managed}) {
+		t.Errorf("Update() = false when the managed-by label is added, want true")
+	}
+}
+
+func TestGuardrailContainerBoundsPredicate(t *testing.T) {
+	p := guardrailContainerBoundsPredicate()
+	guardrail := &workloadsv1.WorkloadClassGuardrail{
+		ObjectMeta: metav1.ObjectMeta{Name: "g", Generation: 1},
+		Spec: workloadsv1.WorkloadClassGuardrailSpec{Constraints: workloadsv1.Constraints{
+			Disruption: workloadsv1.Disruption{MaxNonDisruptionDurationDays: 30},
+			ResourceManagement: &workloadsv1.ResourceManagementConstraints{
+				ContainerBounds: &workloadsv1.ContainerBounds{Max: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+			},
+		}},
+	}
+	with := func(mutate func(*workloadsv1.WorkloadClassGuardrail)) *workloadsv1.WorkloadClassGuardrail {
+		g := guardrail.DeepCopy()
+		g.Generation++
+		mutate(g)
+		return g
+	}
+	testCases := []struct {
+		name string
+		new  *workloadsv1.WorkloadClassGuardrail
+		want bool
+	}{
+		{name: "emergency_override", new: with(func(g *workloadsv1.WorkloadClassGuardrail) { g.Spec.Constraints.Disruption.EmergencyOverride = true })},
+		{name: "max_replicas", new: with(func(g *workloadsv1.WorkloadClassGuardrail) {
+			g.Spec.Constraints.ResourceManagement.MaxReplicas = ptr.To[int32](5)
+		})},
+		{name: "same_bounds_written_differently", new: with(func(g *workloadsv1.WorkloadClassGuardrail) {
+			g.Spec.Constraints.ResourceManagement.ContainerBounds.Max[corev1.ResourceCPU] = resource.MustParse("1000m")
+		})},
+		{name: "container_bounds", want: true, new: with(func(g *workloadsv1.WorkloadClassGuardrail) {
+			g.Spec.Constraints.ResourceManagement.ContainerBounds.Max[corev1.ResourceCPU] = resource.MustParse("2")
+		})},
+		{name: "resource_management_removed", want: true, new: with(func(g *workloadsv1.WorkloadClassGuardrail) {
+			g.Spec.Constraints.ResourceManagement = nil
+		})},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.Update(event.UpdateEvent{ObjectOld: guardrail, ObjectNew: tc.new}); got != tc.want {
+				t.Errorf("Update() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+	if !p.Create(event.CreateEvent{Object: guardrail}) || !p.Delete(event.DeleteEvent{Object: guardrail}) {
+		t.Errorf("Create() and Delete() must pass")
+	}
+}

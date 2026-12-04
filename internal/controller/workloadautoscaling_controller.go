@@ -307,12 +307,6 @@ func (r *WorkloadAutoscalingReconciler) reconcileVPA(ctx context.Context, owner 
 		}
 		return r.deleteManagedVPA(ctx, owner, workload)
 	}
-	if outcome.InPlaceFallback && r.Recorder != nil {
-		r.Recorder.Eventf(wc, nil, corev1.EventTypeWarning, EventReasonInPlaceUnsupported, eventActionReconcileAutoscaler,
-			"The installed VerticalPodAutoscaler does not support the InPlaceOrRecreate update mode, so the InPlacePreferred "+
-				"update strategy falls back to Recreate for %s %s", workload.Kind, workload.Name)
-	}
-
 	vpa := &vpav1.VerticalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, vpa, func() error {
 		if err := r.claimAutoscaler(owner, vpa, "VerticalPodAutoscaler"); err != nil {
@@ -327,6 +321,13 @@ func (r *WorkloadAutoscalingReconciler) reconcileVPA(ctx context.Context, owner 
 	}
 	if op != controllerutil.OperationResultNone {
 		logf.FromContext(ctx).Info("Reconciled VerticalPodAutoscaler", "verticalPodAutoscaler", vpa.Name, "operation", op)
+		// Recorded only when the VerticalPodAutoscaler was written, so that no-op reconciles don't repeat it and a
+		// failed write doesn't report a fallback that wasn't applied.
+		if outcome.InPlaceFallback && r.Recorder != nil {
+			r.Recorder.Eventf(wc, nil, corev1.EventTypeWarning, EventReasonInPlaceUnsupported, eventActionReconcileAutoscaler,
+				"The installed VerticalPodAutoscaler does not support the InPlaceOrRecreate update mode, so the InPlacePreferred "+
+					"update strategy falls back to Recreate for %s %s", workload.Kind, workload.Name)
+		}
 	}
 	return nil
 }
@@ -442,11 +443,12 @@ func (r *WorkloadAutoscalingReconciler) SetupWithManager(mgr ctrl.Manager) error
 				builder.WithPredicates(userAutoscalerPredicate(vpaTargetRef)),
 			).
 			// The effective guardrail containerBounds apply to VerticalPodAutoscalers whose WorkloadClass sets no
-			// bounds. Guardrail status updates are ignored.
+			// bounds. Other guardrail changes only matter through the ResourceManagementValidated condition of the
+			// WorkloadClasses, which is watched above.
 			Watches(
 				&workloadsv1.WorkloadClassGuardrail{},
 				handler.EnqueueRequestsFromMapFunc(r.allWorkloads),
-				builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+				builder.WithPredicates(guardrailContainerBoundsPredicate()),
 			)
 	}
 	return b.Named("workloadautoscaling-" + strings.ToLower(r.Workload.Kind)).Complete(r)
@@ -567,6 +569,34 @@ func managedVPAPredicate() predicate.Funcs {
 			return !equality.Semantic.DeepEqual(oldVPA.Spec, newVPA.Spec) || metadataChanged(oldVPA, newVPA)
 		},
 	}
+}
+
+// guardrailContainerBoundsPredicate passes guardrail creation and deletion, and updates that change the
+// resourceManagement containerBounds, the only guardrail constraint that the managed autoscalers use directly. Every
+// other update, such as disruption settings or the emergency override, is ignored, because it would otherwise
+// enqueue every workload in the cluster.
+func guardrailContainerBoundsPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldGuardrail, okOld := e.ObjectOld.(*workloadsv1.WorkloadClassGuardrail)
+			newGuardrail, okNew := e.ObjectNew.(*workloadsv1.WorkloadClassGuardrail)
+			if !okOld || !okNew {
+				return false
+			}
+			return !equality.Semantic.DeepEqual(guardrailContainerBounds(oldGuardrail), guardrailContainerBounds(newGuardrail))
+		},
+	}
+}
+
+// guardrailContainerBounds returns the resourceManagement containerBounds of a guardrail, or nil if it sets none.
+func guardrailContainerBounds(g *workloadsv1.WorkloadClassGuardrail) *workloadsv1.ContainerBounds {
+	if rm := g.Spec.Constraints.ResourceManagement; rm != nil {
+		return rm.ContainerBounds
+	}
+	return nil
 }
 
 // metadataChanged reports whether the labels or owner references of an object changed.

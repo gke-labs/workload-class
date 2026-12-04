@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"strings"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -132,5 +134,37 @@ var _ = Describe("WorkloadClass Controller resourceManagement validation", func(
 		wc = reconcileAndGet()
 		Expect(meta.FindStatusCondition(wc.Status.Conditions, workloadsv1.ConditionTypeResourceManagementValidated)).To(BeNil())
 		Expect(meta.IsStatusConditionTrue(wc.Status.Conditions, workloadsv1.ConditionTypeValidated)).To(BeTrue())
+	})
+
+	It("records VPANotInstalled only when the ResourceManagementValidated condition changes", func() {
+		recorder, ok := reconciler.Recorder.(*events.FakeRecorder)
+		Expect(ok).To(BeTrue())
+		countVPANotInstalled := func() int {
+			n := 0
+			for {
+				select {
+				case e := <-recorder.Events:
+					if strings.Contains(e, EventReasonVPANotInstalled) {
+						n++
+					}
+				default:
+					return n
+				}
+			}
+		}
+
+		By("enabling rightsizing while the VerticalPodAutoscaler is not installed")
+		wc := &workloadsv1.WorkloadClass{}
+		Expect(k8sClient.Get(ctx, key, wc)).To(Succeed())
+		wc.Spec.ResourceManagement.Rightsizing = &workloadsv1.Rightsizing{}
+		Expect(k8sClient.Update(ctx, wc)).To(Succeed())
+		wc = reconcileAndGet()
+		Expect(meta.FindStatusCondition(wc.Status.Conditions, workloadsv1.ConditionTypeResourceManagementValidated).Message).
+			To(ContainSubstring(vpaNotInstalledMsg))
+		Expect(countVPANotInstalled()).To(Equal(1))
+
+		By("reconciling again without changes")
+		reconcileAndGet()
+		Expect(countVPANotInstalled()).To(BeZero())
 	})
 })

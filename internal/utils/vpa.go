@@ -99,6 +99,11 @@ func BuildVPA(wc *workloadsv1.WorkloadClass, workload WorkloadRef, effective Eff
 	policies := []vpav1.ContainerResourcePolicy{defaultPolicy}
 	off := vpav1.ContainerScalingModeOff
 	for _, name := range r.ExcludeContainers {
+		// The API rejects these, but a WorkloadClass stored before that validation could still hold them. An empty
+		// name or a second "*" policy would make the VerticalPodAutoscaler admission webhook reject every update.
+		if name == "" || name == vpav1.DefaultContainerResourcePolicy {
+			continue
+		}
 		policies = append(policies, vpav1.ContainerResourcePolicy{ContainerName: name, Mode: &off})
 	}
 

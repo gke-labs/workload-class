@@ -257,6 +257,25 @@ func TestBuildVPAGuardrailBoundsApplyWhenTheClassSetsNone(t *testing.T) {
 	}
 }
 
+// The API rejects an empty name and "*" in excludeContainers, but a WorkloadClass stored before that validation could
+// still hold them, and the VerticalPodAutoscaler admission webhook would reject the resulting container policies.
+func TestBuildVPASkipsInvalidExcludedContainers(t *testing.T) {
+	wc := newBuildVPATestWC(&workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{
+		ExcludeContainers: []string{"", vpav1.DefaultContainerResourcePolicy, "istio-proxy"},
+	}})
+	got, _ := BuildVPA(wc, buildVPATestWorkload, EffectiveResourceManagement{}, buildVPATestCaps)
+	if got == nil {
+		t.Fatal("BuildVPA() = nil, want a VerticalPodAutoscaler")
+	}
+	var names []string
+	for _, p := range got.Spec.ResourcePolicy.ContainerPolicies {
+		names = append(names, p.ContainerName)
+	}
+	if want := []string{vpav1.DefaultContainerResourcePolicy, "istio-proxy"}; !slices.Equal(names, want) {
+		t.Errorf("container policies = %q, want %q", names, want)
+	}
+}
+
 func TestBuildVPANoBounds(t *testing.T) {
 	got, _ := BuildVPA(newBuildVPATestWC(&workloadsv1.ResourceManagement{Rightsizing: &workloadsv1.Rightsizing{}}), buildVPATestWorkload, EffectiveResourceManagement{}, buildVPATestCaps)
 	if p := got.Spec.ResourcePolicy.ContainerPolicies[0]; p.MinAllowed != nil || p.MaxAllowed != nil {
