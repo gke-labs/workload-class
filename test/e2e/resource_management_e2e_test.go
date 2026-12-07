@@ -439,7 +439,9 @@ func rmRunningPods(g Gomega, app string) []corev1.Pod {
 
 // rmRestarted reports whether any container of the Pod restarted.
 func rmRestarted(pod corev1.Pod) bool {
-	return slices.ContainsFunc(pod.Status.ContainerStatuses, func(s corev1.ContainerStatus) bool { return s.RestartCount > 0 })
+	return slices.ContainsFunc(pod.Status.ContainerStatuses, func(s corev1.ContainerStatus) bool {
+		return s.RestartCount > 0
+	})
 }
 
 // expectResourceManagementValidated waits until the WorkloadClass has a current, passing

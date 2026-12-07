@@ -217,7 +217,9 @@ func UninstallVPA() {
 	}
 	// Delete the webhook configuration first, so that no request reaches the webhook once its Service and Deployment
 	// are gone.
-	if _, err := Run(exec.Command("kubectl", "delete", "mutatingwebhookconfiguration", "vpa-webhook-config", "--ignore-not-found")); err != nil {
+	webhookCmd := exec.Command("kubectl", "delete", "mutatingwebhookconfiguration", "vpa-webhook-config",
+		"--ignore-not-found")
+	if _, err := Run(webhookCmd); err != nil {
 		warnError(err)
 	}
 	for i := len(vpaManifests) - 1; i >= 0; i-- {
@@ -226,7 +228,8 @@ func UninstallVPA() {
 			warnError(err)
 		}
 	}
-	if _, err := Run(exec.Command("kubectl", "delete", "secret", "vpa-tls-certs", "-n", "kube-system", "--ignore-not-found")); err != nil {
+	secretCmd := exec.Command("kubectl", "delete", "secret", "vpa-tls-certs", "-n", "kube-system", "--ignore-not-found")
+	if _, err := Run(secretCmd); err != nil {
 		warnError(err)
 	}
 }
