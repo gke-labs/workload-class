@@ -267,7 +267,7 @@ func TestBuildVPASkipsInvalidExcludedContainers(t *testing.T) {
 	if got == nil {
 		t.Fatal("BuildVPA() = nil, want a VerticalPodAutoscaler")
 	}
-	var names []string
+	names := make([]string, 0, len(got.Spec.ResourcePolicy.ContainerPolicies))
 	for _, p := range got.Spec.ResourcePolicy.ContainerPolicies {
 		names = append(names, p.ContainerName)
 	}

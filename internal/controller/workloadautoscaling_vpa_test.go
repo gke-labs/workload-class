@@ -297,7 +297,7 @@ func TestUserVPAPredicate(t *testing.T) {
 		t.Errorf("Update() = true for a recommendation update, want false")
 	}
 	retargeted := user.DeepCopy()
-	retargeted.Spec.TargetRef.Name = "api"
+	retargeted.Spec.TargetRef.Name = "checkout"
 	if !p.Update(event.UpdateEvent{ObjectOld: user, ObjectNew: retargeted}) {
 		t.Errorf("Update() = false for a retargeted VerticalPodAutoscaler, want true")
 	}
