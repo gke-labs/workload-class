@@ -65,6 +65,11 @@ type WorkloadClassReconciler struct {
 	// event channel and applies the pending leases of a WorkloadClass when reconciling it. If nil, no leases
 	// are applied.
 	LeaseTracker *utils.PendingLeaseTracker
+
+	// VPAInstalled reports whether the VerticalPodAutoscaler is installed. When it isn't, the
+	// ResourceManagementValidated condition of a WorkloadClass that enables rightsizing says that rightsizing is not
+	// applied, and a VPANotInstalled event is recorded. It never changes the condition's status.
+	VPAInstalled bool
 }
 
 // +kubebuilder:rbac:groups=workloads.gke.io,resources=workloadclasses,verbs=get;list;watch;create;update;patch;delete
@@ -117,7 +122,7 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	disruptionCond := disruptionValidatedCondition(wc, guardrails, overlapping)
 	// The resource management pillar is validated independently of the disruption and placement pillars, so a
 	// resource management error never drops disruption protection or disables valid placement configuration.
-	resourceManagementCond := resourceManagementValidatedCondition(wc, guardrails, overlapping)
+	resourceManagementCond := resourceManagementValidatedCondition(wc, guardrails, overlapping, r.VPAInstalled)
 
 	// 1.2 Advance status.lastDisruptionTime monotonically from the oldest active governed Pod's
 	// CreationTimestamp before calculating readiness. Requiring every active governed Pod to be
@@ -157,10 +162,12 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	staleGeneration := false
 	becameOverdue := false
 	becameShadowed := false
+	resourceManagementCondChanged := false
 	expectedGeneration := wc.Generation
 	if err := utils.UpdateWorkloadClassStatus(ctx, r.Client, r.APIReader, wc, func(latest *workloadsv1.WorkloadClass) bool {
 		becameOverdue = false
 		becameShadowed = false
+		resourceManagementCondChanged = false
 		if latest.Generation != expectedGeneration {
 			staleGeneration = true
 			return false
@@ -180,8 +187,9 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		} else {
 			changed = meta.RemoveStatusCondition(&latest.Status.Conditions, workloadsv1.ConditionTypePlacementValidated) || changed
 		}
-		changed = setOrRemoveStatusCondition(&latest.Status.Conditions,
-			workloadsv1.ConditionTypeResourceManagementValidated, resourceManagementCond) || changed
+		resourceManagementCondChanged = setOrRemoveStatusCondition(&latest.Status.Conditions,
+			workloadsv1.ConditionTypeResourceManagementValidated, resourceManagementCond)
+		changed = resourceManagementCondChanged || changed
 		changed = meta.SetStatusCondition(&latest.Status.Conditions, cond) || changed
 		obsChanged, shadowed := applyObservabilityConditions(latest, snap)
 		changed = obsChanged || changed
@@ -205,6 +213,7 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	r.recordOverdueWarning(wc, becameOverdue)
 	r.recordShadowedWarning(wc, snap, becameShadowed)
+	r.recordVPANotInstalled(wc, resourceManagementCondChanged)
 
 	// 4. Reconcile the Per-Pod PDBs, applying any leases requested by the disruption webhook.
 	// Leases are drained only now, so earlier failures (e.g., status update conflicts) do not discard them.
@@ -1336,6 +1345,7 @@ const (
 	placementUnattachedMsg = "WorkloadClass references an infrastructure profile, but the plugin has not attached"
 	validationPassedMsg    = "WorkloadClass adheres to all Guardrail constraints"
 	noGuardrailsMsg        = "No Guardrails found to validate against"
+	vpaNotInstalledMsg     = "VPA is not installed; rightsizing is not applied"
 	disjointDaysOfWeekMsg  = "cluster guardrails restrict `daysOfWeek` to disjoint sets, so no disruption window can comply; contact your cluster administrator"
 	maxConditionMessageLen = 32768
 	maxReportedOverlaps    = 5
@@ -1484,10 +1494,15 @@ func placementValidatedCondition(
 //
 // Like the other per-pillar conditions, it reports a PodSelector overlap with ReasonSelectorOverlap only when
 // there is no other violation, so consumers can keep treating an overlapping WorkloadClass as valid.
+//
+// When the VerticalPodAutoscaler is not installed and the WorkloadClass enables rightsizing, the message says that
+// rightsizing is not applied. The status doesn't change: autoscaling only needs the core HorizontalPodAutoscaler
+// API, so it keeps working.
 func resourceManagementValidatedCondition(
 	wc *workloadsv1.WorkloadClass,
 	guardrails *workloadsv1.WorkloadClassGuardrailList,
 	overlapping []workloadsv1.WorkloadClass,
+	vpaInstalled bool,
 ) *metav1.Condition {
 	if wc.Spec.ResourceManagement == nil {
 		return nil
@@ -1500,7 +1515,26 @@ func resourceManagementValidatedCondition(
 	}
 	violations = append(violations, validateResourceManagement(wc, guardrails.Items)...)
 	cond := buildValidationCondition(workloadsv1.ConditionTypeResourceManagementValidated, wc.Generation, violations, overlapping, len(guardrails.Items) > 0)
+	if !vpaInstalled && rightsizingEnabled(wc) {
+		cond.Message = truncateMessage(cond.Message+"; "+vpaNotInstalledMsg, maxConditionMessageLen)
+	}
 	return &cond
+}
+
+// rightsizingEnabled reports whether the WorkloadClass sets rightsizing with a mode other than Off.
+func rightsizingEnabled(wc *workloadsv1.WorkloadClass) bool {
+	rm := wc.Spec.ResourceManagement
+	return rm != nil && rm.Rightsizing != nil && utils.RightsizingModeOrDefault(rm.Rightsizing.Mode) != workloadsv1.RightsizingModeOff
+}
+
+// recordVPANotInstalled records a VPANotInstalled warning event when the WorkloadClass enables rightsizing but the
+// VerticalPodAutoscaler is not installed. It is recorded only when the ResourceManagementValidated condition, whose
+// message reports the same problem, changed, so that the reconciles triggered by Pod and PDB events don't repeat it.
+func (r *WorkloadClassReconciler) recordVPANotInstalled(wc *workloadsv1.WorkloadClass, conditionChanged bool) {
+	if !conditionChanged || r.VPAInstalled || r.Recorder == nil || !rightsizingEnabled(wc) {
+		return
+	}
+	r.Recorder.Eventf(wc, nil, corev1.EventTypeWarning, EventReasonVPANotInstalled, "ValidateResourceManagement", vpaNotInstalledMsg)
 }
 
 // validateResourceManagement returns the problems in the WorkloadClass resourceManagement that the CRD schema
