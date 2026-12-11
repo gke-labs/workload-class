@@ -1,0 +1,8 @@
+# Default reviewers automatically requested on ready-for-review pull requests.
+reviewers:
+  - aprajitaarora13
+  - orizabal
+
+ignored_keywords:
+  - DO NOT REVIEW
+  - WIP

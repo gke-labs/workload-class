@@ -1,0 +1,43 @@
+name: Auto Request Review
+
+on:
+  # zizmor: ignore[dangerous-triggers] - runs on pull_request_target so fork
+  # PRs can request reviewers; checks out only main (never PR code) and reads
+  # PR state solely via the GitHub API.
+  pull_request_target:
+    types: [opened, ready_for_review, reopened]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  request-review:
+    name: Request default reviewers
+    if: >-
+      github.repository == 'gke-labs/workload-class' &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Request reviewers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 .github/scripts/auto_request_review.py \
+            --repo "$REPO" \
+            --pr "$PR_NUMBER"
