@@ -11,8 +11,6 @@ code_review:
 ignore_patterns:
   - "**/zz_generated.*.go"
   - "config/crd/bases/**"
-  - "config/rbac/role.yaml"
-  - "config/webhook/manifests.yaml"
   - "dist/install.yaml"
   - "dist/chart/templates/crd/**"
   - "go.sum"

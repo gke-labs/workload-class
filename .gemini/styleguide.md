@@ -7,8 +7,10 @@ This guide defines the review standards for the Workload Class controller and ad
 - **Idempotency and conflict safety:** Reconcilers must be safe to re-run at any point. Status updates and managed resource mutations should handle optimistic concurrency conflicts cleanly (re-fetching and retrying on conflict rather than failing or silently dropping updates).
 - **Status and condition consistency:**
   - Use `metav1.Condition` with accurate `ObservedGeneration` matching `obj.Generation`.
-  - When a `WorkloadClass` fails guardrail validation (`Validated=False`), fail open: open managed PDBs (`maxUnavailable: 100%`) rather than leaving them closed or deleting protection unexpectedly, and skip policy blocking in webhooks.
-  - Preserve `PlacementPluginAttached` generation-matching guarantees before placement controllers or webhooks act on an infrastructure profile.
+  - Preserve per-pillar validation isolation (`DisruptionValidated` and `PlacementValidated` roll up into `Validated`):
+    - Only `DisruptionValidated=False` (excluding `SelectorOverlap`-only) fails disruption protection open — opening existing managed PDBs to `maxUnavailable: 100%`, skipping new PDB creation, and skipping policy blocking in `DisruptionWebhook`.
+    - A placement/plugin failure (`PlacementValidated=False` or `PlacementPluginAttached=False`) sets rollup `Validated=False` **without** opening managed PDBs or disabling `DisruptionWebhook`.
+    - A disruption validation failure (`DisruptionValidated=False`) sets rollup `Validated=False` **without** stopping `PodPlacementDefaulter` mutation when `PlacementValidated=True` (and `PlacementPluginAttached=True` for policy references).
 - **Cache vs. live reads:** Verify whether a read uses the cached manager client or `APIReader`, and respect the scoped informer cache in `cmd/main.go` (do not broaden watches or list cluster-wide resources unnecessarily).
 - **Deterministic resolution and ordering:** Pod-to-`WorkloadClass` matching must agree across controllers and webhooks (namespace `workloads.gke.io/enforced-class` label, then selector specificity, then oldest `creationTimestamp` and lexicographical name). Sort condition messages and event lists so reconciles do not churn on map or cache iteration order.
 - **No hot requeue loops:** Requeue with bounded, computed delays (e.g. next window boundary or overdue deadline) rather than spinning on unchanged state.
@@ -32,10 +34,10 @@ This guide defines the review standards for the Workload Class controller and ad
 - **RBAC least privilege:** Changes to `+kubebuilder:rbac` markers must grant only the minimum API groups, resources, and verbs needed. Flag wildcards (`*`), `secrets`, `pods/exec`, or privilege-escalation verbs.
 - **Spot and reservation placement:** Verify preference ordering (`Spot > Reservation > On-Demand`), `MaxFallbackRatio` enforcement, `FallbackReservationPolicy` matching (skipping `InFallback` / Spot reversion on matching reservation nodes), and `minDurationOnFallback` protection against eviction thrashing.
 
-## 4. Generated Manifests, Helm Chart, and CI
+## 4. Manifests, Helm Chart, and CI
 
-- **Generated artifacts in sync:** API or marker edits under `api/` or `internal/` must keep `api/v1/zz_generated.deepcopy.go`, `config/crd/bases/`, `config/rbac/role.yaml`, `config/webhook/manifests.yaml`, and `dist/install.yaml` in sync (`make manifests generate build-installer`).
-- **Helm CRD template guards:** Mirroring CRD updates into `dist/chart/templates/crd/` must preserve Helm template guards (`{{- if .Values.crd.enable }}`, `{{- if .Values.crd.keep }}`, `{{- end }}`). Flag any edit that strips those guards.
+- **RBAC and webhook manifest parity:** Changes to `+kubebuilder:rbac` markers, webhook registration in `cmd/main.go`, or patches in `config/default/` must stay consistent with `config/rbac/role.yaml`, `config/webhook/manifests.yaml`, `dist/chart/templates/rbac/`, and `dist/chart/templates/webhook/`.
+- **Ignored generated files:** Bulky generated files (`**/zz_generated.*.go`, `config/crd/bases/**`, `dist/install.yaml`, `dist/chart/templates/crd/**`, `go.sum`) are excluded via `.gemini/config.yaml` and are not included in review diffs; do not flag them as missing or out of sync.
 - **GitHub Actions security:** Workflows should follow least-privilege `permissions:` and pin third-party actions to full 40-character commit SHAs with version comments.
 
 ## 5. Go Quality, Logging, and Tests
