@@ -13,7 +13,7 @@ Always fetch the target base branch first so base drift does not pollute or hide
 
 ```bash
 BASE_BRANCH="${BASE_BRANCH:-main}"
-BASE_REMOTE=$(git remote | grep -E '^(upstream|origin)$' | head -n 1)
+BASE_REMOTE=$(git remote get-url upstream >/dev/null 2>&1 && echo upstream || echo origin)
 git fetch "$BASE_REMOTE" "+refs/heads/$BASE_BRANCH:refs/review-base/$BASE_BRANCH" || exit 1
 BASE="refs/review-base/$BASE_BRANCH"
 git diff --stat "$BASE"...HEAD

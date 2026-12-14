@@ -38,5 +38,5 @@ Process a round of review feedback from human reviewers or automated reviewers (
 
 6. **Reply with verifiable evidence and resolve cleanly:**
    - Reply in every thread with either the fixing commit SHA, the source-grounded refutation (`file:line`), or the follow-up issue reference.
-   - **Resolve** threads that are fixed by a commit, or automated-reviewer threads that are cleanly refuted/deferred with a clear reason (branch protection requires all review threads to be resolved before merge).
+   - **Resolve** threads that are fixed by a commit, or automated-reviewer threads that are cleanly refuted/deferred with a clear reason (branch protection on repositories with required conversation resolution blocks merge until threads are resolved).
    - **Leave open** any unresolved design disagreement with a human reviewer so they can confirm and resolve it.

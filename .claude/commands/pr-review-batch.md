@@ -34,7 +34,9 @@ gh pr view <N> --repo "$REPO" --json number,title,state,isDraft,headRefOid,baseR
 
 2. **Fetch base and PR head, then test-merge:**
    ```bash
-   BASE_REMOTE=$(git remote | grep -E '^(upstream|origin)$' | head -n 1)
+   REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)
+   BASE_BRANCH=$(gh pr view <N> --repo "$REPO" --json baseRefName -q .baseRefName)
+   BASE_REMOTE=$(git remote get-url upstream >/dev/null 2>&1 && echo upstream || echo origin)
    git fetch "$BASE_REMOTE" "$BASE_BRANCH"
    git fetch "$BASE_REMOTE" "refs/pull/<N>/head:pr<N>" --force
    git checkout -B "pr-<N>-review" "pr<N>"
