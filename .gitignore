@@ -31,3 +31,7 @@ go.work
 
 # GoReleaser output directory
 release-builds/
+
+# Local Claude Code review worktrees and saved reports
+.claude/worktrees/
+.claude/pr-reviews/
