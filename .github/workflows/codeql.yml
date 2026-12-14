@@ -3,11 +3,6 @@ name: CodeQL
 on:
   push:
     branches: [main]
-    paths:
-      - "**.go"
-      - "go.mod"
-      - "go.sum"
-      - ".github/workflows/**"
   pull_request:
     branches: [main]
     paths:

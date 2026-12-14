@@ -5,7 +5,7 @@ on:
   # PRs can request reviewers; checks out only main (never PR code) and reads
   # PR state solely via the GitHub API.
   pull_request_target:
-    types: [opened, ready_for_review, reopened]
+    types: [opened, ready_for_review, reopened, edited]
     branches: [main]
 
 permissions: {}
@@ -19,7 +19,8 @@ jobs:
     name: Request default reviewers
     if: >-
       github.repository == 'gke-labs/workload-class' &&
-      !github.event.pull_request.draft
+      !github.event.pull_request.draft &&
+      (github.event.action != 'edited' || github.event.changes.base != null)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

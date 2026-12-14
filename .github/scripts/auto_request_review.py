@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -51,8 +52,10 @@ def select_reviewers(
     ignored_keywords: list[str],
 ) -> list[str]:
   """Return reviewers to request, excluding author, existing, and ignored PRs."""
-  upper_title = title.upper()
-  if any(kw.upper() in upper_title for kw in ignored_keywords):
+  if any(
+      re.search(rf"\b{re.escape(kw)}\b", title, re.IGNORECASE)
+      for kw in ignored_keywords
+  ):
     return []
 
   excluded = {
