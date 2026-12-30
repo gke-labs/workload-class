@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -21,7 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
 )
 
 const (
@@ -48,25 +48,9 @@ func IsSpotNode(node *corev1.Node) bool {
 	return node != nil && node.Labels[SpotLabelKey] == SpotLabelValue
 }
 
-// ReservationNodeMatchLabels returns the node label selector matching nodes bound to the configured
-// specific GCE reservation, or nil when res is nil or has an empty name.
-func ReservationNodeMatchLabels(res *workloadsv1.FallbackReservationPolicy) map[string]string {
-	if res == nil || res.Name == "" {
-		return nil
-	}
-	match := map[string]string{
-		ReservationAffinityLabelKey: ReservationAffinitySpecificValue,
-		ReservationNameLabelKey:     res.Name,
-	}
-	if res.Project != "" {
-		match[ReservationProjectLabelKey] = res.Project
-	}
-	return match
-}
-
 // IsMatchingReservationNode reports whether node carries labels matching the configured specific
 // GCE reservation.
-func IsMatchingReservationNode(node *corev1.Node, res *workloadsv1.FallbackReservationPolicy) bool {
+func IsMatchingReservationNode(node *corev1.Node, res *gkev1.FallbackReservationPolicy) bool {
 	if node == nil || res == nil || res.Name == "" {
 		return false
 	}
@@ -105,18 +89,19 @@ func IsPodTargetedForSpot(pod *corev1.Pod) bool {
 	return false
 }
 
-// IsSpotToleration reports whether t tolerates the GKE Spot NoSchedule taint (gke-spot=true).
+// IsSpotToleration reports whether t tolerates the GKE Spot NoSchedule taint (gke-spot=true:NoSchedule): its key is
+// gke-spot, its effect is NoSchedule or empty (which matches all effects), and it either uses the Exists operator or
+// matches the value "true".
 func IsSpotToleration(t corev1.Toleration) bool {
-	return t.Key == SpotLabelKey &&
-		(t.Operator == corev1.TolerationOpEqual || t.Operator == "") &&
-		t.Value == SpotLabelValue &&
-		t.Effect == corev1.TaintEffectNoSchedule
-}
-
-// IsPodActive reports whether the Pod is neither terminating nor in a terminal phase.
-func IsPodActive(pod *corev1.Pod) bool {
-	return pod != nil &&
-		pod.DeletionTimestamp == nil &&
-		pod.Status.Phase != corev1.PodSucceeded &&
-		pod.Status.Phase != corev1.PodFailed
+	if t.Key != SpotLabelKey || (t.Effect != "" && t.Effect != corev1.TaintEffectNoSchedule) {
+		return false
+	}
+	switch t.Operator {
+	case corev1.TolerationOpExists:
+		return true
+	case corev1.TolerationOpEqual, "":
+		return t.Value == SpotLabelValue
+	default:
+		return false
+	}
 }

@@ -26,9 +26,6 @@ spec:
     - jsonPath: .status.conditions[?(@.type=='Validated')].status
       name: Validated
       type: string
-    - jsonPath: .status.conditions[?(@.type=='SpotCapacityAvailable')].status
-      name: SpotAvailable
-      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -135,7 +132,7 @@ spec:
             properties:
               conditions:
                 description: Conditions represent the current state of the GKESpotPlacementPolicy
-                  resource (e.g., Validated, SpotCapacityAvailable).
+                  resource (e.g., Validated).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

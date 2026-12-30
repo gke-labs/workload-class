@@ -1,0 +1,17 @@
+# The e2e suite copies the pinned Go module's config directory here in a temporary overlay.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- config/default
+images:
+- name: ghcr.io/kubernetes-sigs/workload-class
+  newName: example.com/workload-class
+  newTag: v0.0.1
+# Remove this patch when the upstream API no longer bundles a provisional GKE policy.
+patches:
+- patch: |-
+    $patch: delete
+    apiVersion: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    metadata:
+      name: gkespotplacementpolicies.workloads.x-k8s.io

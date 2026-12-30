@@ -1,5 +1,0 @@
-apiVersion: policy/v1
-kind: Eviction
-metadata:
-  name: test-pod
-  namespace: sample

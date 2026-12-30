@@ -1,3 +1,5 @@
 resources:
-- certificate.yaml
+- certificate-webhook.yaml
 - issuer.yaml
+configurations:
+- kustomizeconfig.yaml

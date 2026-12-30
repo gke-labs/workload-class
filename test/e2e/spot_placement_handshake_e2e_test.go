@@ -1,7 +1,7 @@
 //go:build e2e
 
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -32,7 +32,7 @@ import (
 
 const (
 	spotGuardrailYAML = `
-apiVersion: workloads.gke.io/v1
+apiVersion: workloads.x-k8s.io/v1alpha1
 kind: WorkloadClassGuardrail
 metadata:
   name: default
@@ -44,7 +44,6 @@ spec:
         - Sunday
       maxAllowedWindows: 2
       maxNonDisruptionDurationDays: 30
-  pluginConstraints:
     placement:
       - name: gke-spot-placement
         parameters:
@@ -85,7 +84,7 @@ spec:
 `
 
 	validSpotWorkloadClassYAML = `
-apiVersion: workloads.gke.io/v1
+apiVersion: workloads.x-k8s.io/v1alpha1
 kind: WorkloadClass
 metadata:
   name: spot-batch
@@ -130,38 +129,15 @@ func getConditionField(resource, name, ns, condType, field string) (string, erro
 	}
 	jsonPath := fmt.Sprintf("jsonpath={.status.conditions[?(@.type=='%s')].%s}", condType, field)
 	args = append(args, "-o", jsonPath)
-	cmd := exec.Command("kubectl", args...)
-	out, err := utils.Run(cmd)
-	return strings.TrimSpace(out), err
+	out, err := kubectlJSON(nil, args...)
+	return strings.TrimSpace(string(out)), err
 }
 
 var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, func() {
 	BeforeAll(func() {
-		By("creating manager namespace")
-		cmd := exec.Command("kubectl", "create", "ns", namespace)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to create namespace")
-
-		By("labeling the namespace to enforce the restricted security policy")
-		cmd = exec.Command("kubectl", "label", "--overwrite", "ns", namespace,
-			"pod-security.kubernetes.io/enforce=restricted")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to label namespace with restricted policy")
-
-		By("installing CRDs")
-		cmd = exec.Command("make", "install")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
-
-		By("deploying the controller-manager")
-		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
-
-		By("Applying sample namespace")
-		cmd = exec.Command("kubectl", "apply", "-f", "config/samples/sample_namespace.yaml")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to apply sample namespace")
+		By("creating the sample namespace")
+		_, err := utils.Run(exec.Command("kubectl", "create", "ns", "sample"))
+		Expect(err).NotTo(HaveOccurred())
 
 		By("Waiting for webhook to be ready by applying the WorkloadClassGuardrail")
 		Eventually(func() error {
@@ -171,21 +147,11 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 
 	AfterAll(func() {
 		By("cleaning up test resources")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclass", "spot-batch", "-n", "sample", "--ignore-not-found"))
+		_, _ = utils.Run(exec.Command(
+			"kubectl", "delete", "workloadclass", "spot-batch", "-n", "sample", "--ignore-not-found"))
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "gkespotplacementpolicy", "gke-t2d-spot", "--ignore-not-found"))
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclassguardrail", "default", "--ignore-not-found"))
-
-		By("undeploying the controller-manager")
-		cmd := exec.Command("make", "undeploy")
-		_, _ = utils.Run(cmd)
-
-		By("uninstalling CRDs")
-		cmd = exec.Command("make", "uninstall")
-		_, _ = utils.Run(cmd)
-
-		By("removing manager namespace")
-		cmd = exec.Command("kubectl", "delete", "ns", namespace, "--ignore-not-found")
-		_, _ = utils.Run(cmd)
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", "sample", "--ignore-not-found"))
 	})
 
 	AfterEach(func() {
@@ -193,14 +159,16 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 		if specReport.Failed() {
 			// Look the pod up fresh on every failure so a failed lookup never reuses a stale name.
 			var controllerPodName string
-			podCmd := exec.Command("kubectl", "get", "pods", "-n", namespace, "-l", "control-plane=controller-manager", "-o", "jsonpath={.items[0].metadata.name}")
+			podCmd := exec.Command("kubectl", "get", "pods", "-n", namespace, "-l", "app.kubernetes.io/name=gke-spot",
+				"-o", "jsonpath={.items[0].metadata.name}")
 			if podOutput, err := utils.Run(podCmd); err == nil {
 				controllerPodName = strings.TrimSpace(podOutput)
 			}
 
 			By("Fetching controller manager pod logs")
 			if controllerPodName == "" {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Skipping controller logs: no controller-manager pod found in namespace %s\n", namespace)
+				_, _ = fmt.Fprintf(GinkgoWriter,
+					"Skipping controller logs: no controller-manager pod found in namespace %s\n", namespace)
 			} else {
 				cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
 				if controllerLogs, err := utils.Run(cmd); err == nil {
@@ -220,18 +188,24 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 		}
 
 		By("Cleaning up WorkloadClass and GKESpotPlacementPolicy between tests")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclass", "spot-batch", "-n", "sample", "--ignore-not-found"))
+		_, _ = utils.Run(exec.Command(
+			"kubectl", "delete", "workloadclass", "spot-batch", "-n", "sample", "--ignore-not-found"))
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "gkespotplacementpolicy", "gke-t2d-spot", "--ignore-not-found"))
 
 		By("Resetting WorkloadClassGuardrail to default spot constraints")
 		Expect(applyManifest(spotGuardrailYAML)).To(Succeed())
 	})
 
-	SetDefaultEventuallyTimeout(2 * time.Minute)
-	SetDefaultEventuallyPollingInterval(time.Second)
+	It("validates GKE guardrail parameters but leaves other plugins' parameters alone", func() {
+		invalid := strings.Replace(spotGuardrailYAML, `minSpotRatio: "60%"`, `minSpotRatio: "101%"`, 1)
+		Expect(applyManifest(invalid)).To(MatchError(ContainSubstring("minSpotRatio")))
+		foreign := strings.Replace(invalid, "name: gke-spot-placement", "name: other-provider", 1)
+		Expect(applyManifest(foreign)).To(Succeed())
+	})
 
 	Context("Spot Placement Policy Handshake", func() {
-		It("should attach the plugin and validate WorkloadClass when guardrail, spot policy, and capacity strategy are valid", func() {
+		It("should attach the plugin and validate WorkloadClass when guardrail, spot policy, "+
+			"and capacity strategy are valid", func() {
 			By("Creating a valid GKESpotPlacementPolicy")
 			Expect(applyManifest(validSpotPolicyYAML)).To(Succeed())
 
@@ -249,28 +223,32 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 			By("Creating a WorkloadClass with valid CapacityStrategy referencing the GKESpotPlacementPolicy")
 			Expect(applyManifest(validSpotWorkloadClassYAML)).To(Succeed())
 
-			By("Verifying PlacementPluginAttached=True and Validated=True on the WorkloadClass")
+			By("Verifying PlacementPluginAttached=True and PlacementValidated=True on the WorkloadClass")
 			Eventually(func(g Gomega) {
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("True"))
 
-				attachedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
+				attachedReason, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedReason).To(Equal("ProfileResolved"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("True"))
 
-				validatedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "reason")
+				validatedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "reason")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedReason).To(Equal("ValidationPassed"))
 			}).Should(Succeed())
 		})
 
-		It("should set PlacementPluginAttached=False when spot policy is invalid, and update to True once the spot policy becomes valid", func() {
-			By("Creating an invalid GKESpotPlacementPolicy (reversion action Lazy violates guardrail RequiredReversionAction Active)")
+		It("should set PlacementPluginAttached=False when spot policy is invalid, "+
+			"and update to True once the spot policy becomes valid", func() {
+			By("Creating an invalid GKESpotPlacementPolicy " +
+				"(reversion action Lazy violates guardrail RequiredReversionAction Active)")
 			Expect(applyManifest(invalidSpotPolicyYAML)).To(Succeed())
 
 			By("Verifying the GKESpotPlacementPolicy is Validated=False")
@@ -287,21 +265,23 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 			By("Creating a WorkloadClass with a valid CapacityStrategy referencing the invalid GKESpotPlacementPolicy")
 			Expect(applyManifest(validSpotWorkloadClassYAML)).To(Succeed())
 
-			By("Verifying PlacementPluginAttached=False and Validated=False on the WorkloadClass")
+			By("Verifying PlacementPluginAttached=False and PlacementValidated=False on the WorkloadClass")
 			Eventually(func(g Gomega) {
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("False"))
 
-				attachedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
+				attachedReason, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedReason).To(Equal("PluginResolutionFailed"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("False"))
 
-				validatedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "reason")
+				validatedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "reason")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedReason).To(Equal("ValidationFailed"))
 			}).Should(Succeed())
@@ -309,25 +289,28 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 			By("Updating the GKESpotPlacementPolicy to be valid")
 			Expect(applyManifest(validSpotPolicyYAML)).To(Succeed())
 
-			By("Verifying the GKESpotPlacementPolicy becomes Validated=True and the WorkloadClass transitions to PlacementPluginAttached=True and Validated=True")
+			By("Verifying the GKESpotPlacementPolicy becomes Validated=True and the WorkloadClass " +
+				"transitions to PlacementPluginAttached=True and PlacementValidated=True")
 			Eventually(func(g Gomega) {
 				policyStatus, err := getConditionField("gkespotplacementpolicy", "gke-t2d-spot", "", "Validated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(policyStatus).To(Equal("True"))
 
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("True"))
 
-				attachedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
+				attachedReason, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedReason).To(Equal("ProfileResolved"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("True"))
 
-				validatedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "reason")
+				validatedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "reason")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedReason).To(Equal("ValidationPassed"))
 			}).Should(Succeed())
@@ -337,13 +320,15 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 			By("Creating a WorkloadClass referencing a non-existent GKESpotPlacementPolicy")
 			Expect(applyManifest(validSpotWorkloadClassYAML)).To(Succeed())
 
-			By("Verifying PlacementPluginAttached=False with PluginResolutionFailed and Validated=False")
+			By("Verifying PlacementPluginAttached=False with PluginResolutionFailed and PlacementValidated=False")
 			Eventually(func(g Gomega) {
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("False"))
 
-				attachedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
+				attachedReason, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedReason).To(Equal("PluginResolutionFailed"))
 
@@ -351,7 +336,7 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedMsg).To(ContainSubstring("not found"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("False"))
 			}).Should(Succeed())
@@ -359,13 +344,14 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 			By("Creating the referenced GKESpotPlacementPolicy")
 			Expect(applyManifest(validSpotPolicyYAML)).To(Succeed())
 
-			By("Verifying PlacementPluginAttached=True and Validated=True after policy creation")
+			By("Verifying PlacementPluginAttached=True and PlacementValidated=True after policy creation")
 			Eventually(func(g Gomega) {
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("True"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("True"))
 			}).Should(Succeed())
@@ -374,72 +360,83 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 			_, err := utils.Run(exec.Command("kubectl", "delete", "gkespotplacementpolicy", "gke-t2d-spot"))
 			Expect(err).NotTo(HaveOccurred())
 
-			By("Verifying PlacementPluginAttached=False and Validated=False after policy deletion")
+			By("Verifying PlacementPluginAttached=False and PlacementValidated=False after policy deletion")
 			Eventually(func(g Gomega) {
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("False"))
 
-				attachedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
+				attachedReason, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedReason).To(Equal("PluginResolutionFailed"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("False"))
 			}).Should(Succeed())
 		})
 
-		It("should keep PlacementPluginAttached=True but mark Validated=False when WorkloadClass CapacityStrategy violates guardrail, then pass when fixed", func() {
+		It("should keep PlacementPluginAttached=True but mark PlacementValidated=False "+
+			"when WorkloadClass CapacityStrategy violates guardrail, then pass when fixed", func() {
 			By("Creating a valid GKESpotPlacementPolicy")
 			Expect(applyManifest(validSpotPolicyYAML)).To(Succeed())
 
 			By("Creating a WorkloadClass with valid CapacityStrategy referencing the GKESpotPlacementPolicy")
 			Expect(applyManifest(validSpotWorkloadClassYAML)).To(Succeed())
 
-			By("Verifying initial state is PlacementPluginAttached=True and Validated=True")
+			By("Verifying initial state is PlacementPluginAttached=True and PlacementValidated=True")
 			Eventually(func(g Gomega) {
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("True"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("True"))
 			}).Should(Succeed())
 
 			By("Patching WorkloadClass CapacityStrategy with spotRatio below guardrail minSpotRatio (20% < 60%)")
 			patch := `{"spec": {"capacityStrategy": {"spotRatio": "20%"}}}`
-			_, err := utils.Run(exec.Command("kubectl", "patch", "workloadclass", "spot-batch", "-n", "sample", "--type", "merge", "-p", patch))
+			_, err := utils.Run(exec.Command("kubectl", "patch", "workloadclass", "spot-batch",
+				"-n", "sample", "--type", "merge", "-p", patch))
 			Expect(err).NotTo(HaveOccurred())
 
-			By("Verifying PlacementPluginAttached=True while Validated=False due to CapacityStrategy violation")
+			By("checking the placement failure does not overwrite the upstream disruption validation result")
+			expectWorkloadClassCondition("spot-batch", "sample", "Validated", "True")
+			By("Verifying PlacementPluginAttached=True while PlacementValidated=False due to CapacityStrategy violation")
 			Eventually(func(g Gomega) {
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("True"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("False"))
 
-				validatedMsg, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "message")
+				validatedMsg, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "message")
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(validatedMsg).To(Equal("spotRatio 20% is less than guardrail minSpotRatio 60%"))
+				g.Expect(validatedMsg).To(ContainSubstring("20%"))
+				g.Expect(validatedMsg).To(ContainSubstring("60%"))
 			}).Should(Succeed())
 
 			By("Patching WorkloadClass CapacityStrategy back to a valid spotRatio (80%)")
 			patchValid := `{"spec": {"capacityStrategy": {"spotRatio": "80%"}}}`
-			_, err = utils.Run(exec.Command("kubectl", "patch", "workloadclass", "spot-batch", "-n", "sample", "--type", "merge", "-p", patchValid))
+			_, err = utils.Run(exec.Command("kubectl", "patch", "workloadclass", "spot-batch",
+				"-n", "sample", "--type", "merge", "-p", patchValid))
 			Expect(err).NotTo(HaveOccurred())
 
-			By("Verifying both PlacementPluginAttached=True and Validated=True")
+			By("Verifying both PlacementPluginAttached=True and PlacementValidated=True")
 			Eventually(func(g Gomega) {
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("True"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("True"))
 			}).Should(Succeed())
@@ -450,54 +447,39 @@ var _ = Describe("WorkloadClass and GKESpotPlacementPolicy Handshake", Ordered, 
 			Expect(applyManifest(validSpotPolicyYAML)).To(Succeed())
 			Expect(applyManifest(validSpotWorkloadClassYAML)).To(Succeed())
 
-			By("Verifying initial state is PlacementPluginAttached=True and Validated=True")
+			By("Verifying initial state is PlacementPluginAttached=True and PlacementValidated=True")
 			Eventually(func(g Gomega) {
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("True"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("True"))
 			}).Should(Succeed())
 
 			By("Updating the WorkloadClassGuardrail to forbid Spot placement")
-			forbiddenGuardrailYAML := `
-apiVersion: workloads.gke.io/v1
-kind: WorkloadClassGuardrail
-metadata:
-  name: default
-spec:
-  constraints:
-    disruption:
-      daysOfWeek:
-        - Saturday
-        - Sunday
-      maxAllowedWindows: 2
-      maxNonDisruptionDurationDays: 30
-  pluginConstraints:
-    placement:
-      - name: gke-spot-placement
-        parameters:
-          enforcementMode: Forbidden
-`
-			Expect(applyManifest(forbiddenGuardrailYAML)).To(Succeed())
+			Expect(applyManifest(placementForbiddenGuardrailYAML)).To(Succeed())
 
-			By("Verifying GKESpotPlacementPolicy becomes Validated=False and WorkloadClass becomes PlacementPluginAttached=False and Validated=False")
+			By("Verifying GKESpotPlacementPolicy becomes Validated=False and WorkloadClass becomes " +
+				"PlacementPluginAttached=False and PlacementValidated=False")
 			Eventually(func(g Gomega) {
 				policyStatus, err := getConditionField("gkespotplacementpolicy", "gke-t2d-spot", "", "Validated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(policyStatus).To(Equal("False"))
 
-				attachedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
+				attachedStatus, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedStatus).To(Equal("False"))
 
-				attachedReason, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
+				attachedReason, err := getConditionField(
+					"workloadclass", "spot-batch", "sample", "PlacementPluginAttached", "reason")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(attachedReason).To(Equal("PluginResolutionFailed"))
 
-				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "Validated", "status")
+				validatedStatus, err := getConditionField("workloadclass", "spot-batch", "sample", "PlacementValidated", "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(validatedStatus).To(Equal("False"))
 			}).Should(Succeed())

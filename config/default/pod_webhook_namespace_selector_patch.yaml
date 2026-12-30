@@ -1,15 +1,10 @@
-# Exclude system namespaces from the Pod placement webhook. With failurePolicy: Fail and no namespaceSelector,
-# the API server would block recreating the controller-manager Pod itself (and other system Pods) whenever the
-# webhook endpoint is down.
-#
-# This is a strategic merge patch: webhooks are merged by name, so the selector is applied to mpod-v1.kb.io
-# regardless of where controller-gen places it in the list.
+# Keep the plugin and its dependencies out of Pod placement admission.
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
   name: mutating-webhook-configuration
 webhooks:
-- name: mpod-v1.kb.io
+- name: mpod-placement.workloads.gke.io
   namespaceSelector:
     matchExpressions:
     - key: kubernetes.io/metadata.name
@@ -18,3 +13,4 @@ webhooks:
       - kube-system
       - cert-manager
       - workload-class-system
+      - gke-spot-system

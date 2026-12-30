@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,24 +19,26 @@ package utils
 import (
 	"testing"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
-func gkeRef(group string) *workloadsv1.InfrastructureProfileReference {
-	return &workloadsv1.InfrastructureProfileReference{Group: group, Kind: workloadsv1.GKESpotPlacementPolicyKind, Name: "p"}
+func gkeRef(group string) *workloadsv1alpha1.InfrastructureProfileReference {
+	return &workloadsv1alpha1.InfrastructureProfileReference{Group: group, Kind: gkev1.GKESpotPlacementPolicyKind, Name: "p"}
 }
 
 func TestReferencesGKESpotPlacementPolicy(t *testing.T) {
 	testCases := []struct {
 		name string
-		ref  *workloadsv1.InfrastructureProfileReference
+		ref  *workloadsv1alpha1.InfrastructureProfileReference
 		want bool
 	}{
 		{name: "nil", ref: nil, want: false},
-		{name: "GKE policy with group", ref: gkeRef(workloadsv1.GroupVersion.Group), want: true},
-		{name: "GKE policy without group", ref: gkeRef(""), want: true},
+		{name: "GKE policy with group", ref: gkeRef(gkev1.GroupVersion.Group), want: true},
+		{name: "GKE policy without group", ref: gkeRef(""), want: false},
+		{name: "upstream group", ref: gkeRef(workloadsv1alpha1.GroupVersion.Group), want: false},
 		{name: "GKE policy kind in another group", ref: gkeRef("other.example.io"), want: false},
-		{name: "other kind", ref: &workloadsv1.InfrastructureProfileReference{Kind: "KarpenterSpotPolicy", Name: "p"}, want: false},
+		{name: "other kind", ref: &workloadsv1alpha1.InfrastructureProfileReference{Group: gkev1.GroupVersion.Group, Kind: "KarpenterSpotPolicy", Name: "p"}, want: false},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,21 +59,21 @@ func TestTargetsSpotAndIsGKESpotManaged(t *testing.T) {
 
 	testCases := []struct {
 		name        string
-		cs          *workloadsv1.CapacityStrategy
-		ref         *workloadsv1.InfrastructureProfileReference
+		cs          *workloadsv1alpha1.CapacityStrategy
+		ref         *workloadsv1alpha1.InfrastructureProfileReference
 		wantSpot    bool
 		wantManaged bool
 	}{
-		{name: "no CapacityStrategy", wantSpot: false, wantManaged: false},
-		{name: "default type, no ref", cs: &workloadsv1.CapacityStrategy{}, wantSpot: true, wantManaged: true},
-		{name: "Spot with GKE ref", cs: &workloadsv1.CapacityStrategy{Type: workloadsv1.SpotPlacementTypeSpot}, ref: gkeRef(""), wantSpot: true, wantManaged: true},
-		{name: "Spot with 0% ratio", cs: &workloadsv1.CapacityStrategy{Type: workloadsv1.SpotPlacementTypeSpot, SpotRatio: "0%"}, ref: gkeRef(""), wantSpot: false, wantManaged: true},
-		{name: "OnDemand with GKE ref", cs: &workloadsv1.CapacityStrategy{Type: workloadsv1.SpotPlacementTypeOnDemand}, ref: gkeRef(""), wantSpot: false, wantManaged: true},
-		{name: "Spot with other profile kind", cs: &workloadsv1.CapacityStrategy{}, ref: &workloadsv1.InfrastructureProfileReference{Kind: "KarpenterSpotPolicy", Name: "p"}, wantSpot: true, wantManaged: false},
+		{name: "no CapacityStrategy", ref: gkeRef(gkev1.GroupVersion.Group), wantSpot: false, wantManaged: false},
+		{name: "default type, no ref", cs: &workloadsv1alpha1.CapacityStrategy{}, wantSpot: true, wantManaged: false},
+		{name: "Spot with GKE ref", cs: &workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeSpot}, ref: gkeRef(gkev1.GroupVersion.Group), wantSpot: true, wantManaged: true},
+		{name: "Spot with 0% ratio", cs: &workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeSpot, SpotRatio: "0%"}, ref: gkeRef(gkev1.GroupVersion.Group), wantSpot: false, wantManaged: true},
+		{name: "OnDemand with GKE ref", cs: &workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeOnDemand}, ref: gkeRef(gkev1.GroupVersion.Group), wantSpot: false, wantManaged: true},
+		{name: "Spot with other profile kind", cs: &workloadsv1alpha1.CapacityStrategy{}, ref: &workloadsv1alpha1.InfrastructureProfileReference{Group: gkev1.GroupVersion.Group, Kind: "KarpenterSpotPolicy", Name: "p"}, wantSpot: true, wantManaged: false},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			wc := &workloadsv1.WorkloadClass{}
+			wc := &workloadsv1alpha1.WorkloadClass{}
 			wc.Spec.CapacityStrategy = tc.cs
 			wc.Spec.InfrastructureProfileRef = tc.ref
 			if got := TargetsSpot(wc); got != tc.wantSpot {

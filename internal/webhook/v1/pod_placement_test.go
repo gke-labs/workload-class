@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -24,13 +24,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/internal/utils"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 const (
@@ -39,33 +36,14 @@ const (
 	testPolicyName = "spot-policy"
 )
 
-func newTestScheme() *runtime.Scheme {
-	s := runtime.NewScheme()
-	Expect(clientgoscheme.AddToScheme(s)).To(Succeed())
-	Expect(workloadsv1.AddToScheme(s)).To(Succeed())
-	return s
-}
-
-func newWorkloadClass(cs *workloadsv1.CapacityStrategy, conds []metav1.Condition) *workloadsv1.WorkloadClass {
-	return &workloadsv1.WorkloadClass{
-		ObjectMeta: metav1.ObjectMeta{Name: testWLCName, Namespace: testNamespace},
-		Spec: workloadsv1.WorkloadClassSpec{
-			PodSelector:      &metav1.LabelSelector{MatchLabels: map[string]string{"app": "batch"}},
-			CapacityStrategy: cs,
-			InfrastructureProfileRef: &workloadsv1.InfrastructureProfileReference{
-				Group: "workloads.gke.io",
-				Kind:  workloadsv1.GKESpotPlacementPolicyKind,
-				Name:  testPolicyName,
-			},
-		},
-		Status: workloadsv1.WorkloadClassStatus{Conditions: conds},
-	}
-}
-
-func newSpotPolicy(spec workloadsv1.GKESpotPlacementPolicySpec) *workloadsv1.GKESpotPlacementPolicy {
-	return &workloadsv1.GKESpotPlacementPolicy{
+// newSpotPolicy returns a GKESpotPlacementPolicy that the GKESpotPlacementPolicy controller has validated.
+func newSpotPolicy(spec gkev1.GKESpotPlacementPolicySpec) *gkev1.GKESpotPlacementPolicy {
+	return &gkev1.GKESpotPlacementPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: testPolicyName},
 		Spec:       spec,
+		Status: gkev1.GKESpotPlacementPolicyStatus{Conditions: []metav1.Condition{{
+			Type: workloadsv1alpha1.ConditionTypeValidated, Status: metav1.ConditionTrue, Reason: workloadsv1alpha1.ReasonValidationPassed,
+		}}},
 	}
 }
 
@@ -74,31 +52,6 @@ func newIncomingPod() *corev1.Pod {
 		ObjectMeta: metav1.ObjectMeta{GenerateName: "batch-", Namespace: testNamespace, Labels: map[string]string{"app": "batch"}},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
 	}
-}
-
-func newExistingPod(name, nodeName string, targetSpot bool) *corev1.Pod {
-	p := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: map[string]string{"app": "batch"}},
-		Spec:       corev1.PodSpec{NodeName: nodeName},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-	}
-	if targetSpot {
-		ensureSpotToleration(p)
-	}
-	return p
-}
-
-func newNode(name string, spot bool) *corev1.Node {
-	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{}}}
-	if spot {
-		n.Labels[SpotLabelKey] = SpotLabelValue
-	}
-	return n
-}
-
-func newDefaulter(objs ...client.Object) *PodPlacementDefaulter {
-	c := fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(objs...).Build()
-	return &PodPlacementDefaulter{Client: c}
 }
 
 func preferredTerms(pod *corev1.Pod) []corev1.PreferredSchedulingTerm {
@@ -125,7 +78,119 @@ func expectOnDemand(pod *corev1.Pod) {
 	}
 }
 
+func newExistingPod(name, nodeName string, targetSpot bool) *corev1.Pod {
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: map[string]string{"app": "batch"}},
+		Spec:       corev1.PodSpec{NodeName: nodeName},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	if targetSpot {
+		ensureSpotToleration(p)
+	}
+	return p
+}
+
+func newNode(name string, spot bool) *corev1.Node {
+	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{}}}
+	if spot {
+		n.Labels[SpotLabelKey] = SpotLabelValue
+	}
+	return n
+}
+
 var _ = Describe("Pod placement helpers", func() {
+	Context("Pod state inspection", func() {
+		var testCtx context.Context
+
+		BeforeEach(func() {
+			testCtx = context.Background()
+		})
+
+		It("counts only active Pods selected by the WorkloadClass", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{}, nil)
+			succeeded := newExistingPod("batch-done", "spot-node", true)
+			succeeded.Status.Phase = corev1.PodSucceeded
+			unselected := newExistingPod("other", "spot-node", true)
+			unselected.Labels = map[string]string{"app": "other"}
+
+			d := newDefaulter(
+				newExistingPod("batch-0", "spot-node", true),
+				newExistingPod("batch-1", "od-node", false),
+				newExistingPod("batch-pending", "", true), // unscheduled but targeted for Spot
+				succeeded, unselected,
+				newNode("spot-node", true), newNode("od-node", false),
+			)
+
+			c, err := d.countWorkloadClassPods(testCtx, newIncomingPod(), wlc, newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(c.effectiveSpot).To(Equal(2))
+			Expect(c.total).To(Equal(3))
+			Expect(c.fallback).To(Equal(0))
+		})
+
+		It("counts every Pod in the namespace for the namespace-enforced WorkloadClass, regardless of its PodSelector", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{}, nil)
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: testNamespace, Labels: map[string]string{workloadsv1alpha1.EnforcedWorkloadClassLabel: testWLCName},
+			}}
+			// Not matched by the WorkloadClass's app=batch selector, but it belongs to the namespace's enforced WorkloadClass.
+			unlabeled := newExistingPod("other", "spot-node", true)
+			unlabeled.Labels = map[string]string{"app": "other"}
+
+			d := newDefaulter(
+				ns, wlc,
+				newExistingPod("batch-0", "spot-node", true),
+				unlabeled,
+				newNode("spot-node", true),
+			)
+
+			c, err := d.countWorkloadClassPods(testCtx, newIncomingPod(), wlc, newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(c.effectiveSpot).To(Equal(2))
+			Expect(c.total).To(Equal(2))
+		})
+
+		It("counts a Spot-targeted Pod on an On-Demand node as fallback", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{}, nil)
+			d := newDefaulter(newExistingPod("batch-0", "od-node", true), newNode("od-node", false))
+			c, err := d.countWorkloadClassPods(testCtx, newIncomingPod(), wlc, newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(c.fallback).To(Equal(1))
+		})
+
+		It("does not count Spot-targeted Pods on matching prepaid reservation nodes as fallback", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{}, nil)
+			policy := newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{
+				FallbackReservation: &gkev1.FallbackReservationPolicy{Name: "ml-a3-res", Project: "host-proj"},
+			})
+			resNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Name: "res-node",
+				Labels: map[string]string{
+					ReservationAffinityLabelKey: "specific",
+					ReservationNameLabelKey:     "ml-a3-res",
+					ReservationProjectLabelKey:  "host-proj",
+				},
+			}}
+			d := newDefaulter(newExistingPod("batch-0", "res-node", true), resNode)
+			c, err := d.countWorkloadClassPods(testCtx, newIncomingPod(), wlc, policy)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(c.fallback).To(Equal(0))
+			Expect(c.effectiveSpot).To(Equal(0))
+			Expect(c.total).To(Equal(1))
+		})
+
+		It("does not count Spot-targeted Pods on Spot nodes as fallback", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{}, nil)
+			d := newDefaulter(newExistingPod("batch-0", "spot-node", true), newNode("spot-node", true))
+			c, err := d.countWorkloadClassPods(testCtx, newIncomingPod(), wlc, newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(c.fallback).To(Equal(0))
+			Expect(c.effectiveSpot).To(Equal(1))
+		})
+	})
+})
+
+var _ = Describe("Pod mutation helpers", func() {
 	Context("mutateForOnDemand", func() {
 		It("strips Spot targeting, keeps other tolerations, and requires non-Spot nodes", func() {
 			other := corev1.Toleration{Key: "dedicated", Operator: corev1.TolerationOpEqual, Value: "batch", Effect: corev1.TaintEffectNoSchedule}
@@ -180,17 +245,17 @@ var _ = Describe("Pod placement helpers", func() {
 			pod := newIncomingPod()
 			ensureSpotToleration(pod)
 
-			mutateForSpot(pod, workloadsv1.FallbackActionFail, nil)
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFail, newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{}))
 
 			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{SpotLabelKey: SpotLabelValue}))
 			Expect(pod.Spec.Tolerations).To(HaveLen(1))
 			Expect(pod.Spec.Affinity).To(BeNil())
 		})
 
-		It("prefers Spot without required affinity when fallback is FallbackToOnDemand and there is no policy", func() {
+		It("prefers Spot without required affinity when fallback is FallbackToOnDemand and the policy imposes no restrictions", func() {
 			pod := newIncomingPod()
 
-			mutateForSpot(pod, workloadsv1.FallbackActionFallbackToOnDemand, nil)
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFallbackToOnDemand, newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{}))
 
 			Expect(utils.IsPodTargetedForSpot(pod)).To(BeTrue())
 			Expect(pod.Spec.NodeSelector).NotTo(HaveKey(SpotLabelKey))
@@ -200,9 +265,9 @@ var _ = Describe("Pod placement helpers", func() {
 
 		It("restricts On-Demand fallback to the policy's machine families", func() {
 			pod := newIncomingPod()
-			policy := newSpotPolicy(workloadsv1.GKESpotPlacementPolicySpec{FallbackAllowedMachineFamilies: []string{"e2", "n2d"}})
+			policy := newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{FallbackAllowedMachineFamilies: []string{"e2", "n2d"}})
 
-			mutateForSpot(pod, workloadsv1.FallbackActionFallbackToOnDemand, policy)
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFallbackToOnDemand, policy)
 
 			Expect(requiredTerms(pod)).To(Equal([]corev1.NodeSelectorTerm{
 				{MatchExpressions: []corev1.NodeSelectorRequirement{spotIn()}},
@@ -213,11 +278,34 @@ var _ = Describe("Pod placement helpers", func() {
 			}))
 		})
 
+		It("does not share the policy's machine families slice with the Pod", func() {
+			pod := newIncomingPod()
+			policy := newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{FallbackAllowedMachineFamilies: []string{"e2", "n2d"}})
+
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFallbackToOnDemand, policy)
+			requiredTerms(pod)[1].MatchExpressions[1].Values[0] = "mutated"
+
+			Expect(policy.Spec.FallbackAllowedMachineFamilies).To(Equal([]string{"e2", "n2d"}))
+		})
+
+		It("removes a pre-existing gke-spot nodeSelector so FallbackToOnDemand can fall back", func() {
+			pod := newIncomingPod()
+			setNodeSelector(pod, SpotLabelKey, SpotLabelValue)
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFallbackToOnDemand, newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{}))
+			Expect(pod.Spec.NodeSelector).NotTo(HaveKey(SpotLabelKey))
+
+			withClass := newIncomingPod()
+			setNodeSelector(withClass, SpotLabelKey, SpotLabelValue)
+			mutateForSpot(withClass, workloadsv1alpha1.FallbackActionFallbackToOnDemand,
+				newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{CustomComputeClass: "spot-first"}))
+			Expect(withClass.Spec.NodeSelector).To(Equal(map[string]string{ComputeClassLabelKey: "spot-first"}))
+		})
+
 		It("targets the policy's CustomComputeClass with toleration and Warden-safe gke-provisioning affinity", func() {
-			policy := newSpotPolicy(workloadsv1.GKESpotPlacementPolicySpec{CustomComputeClass: "spot-first"})
+			policy := newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{CustomComputeClass: "spot-first"})
 
 			pod := newIncomingPod()
-			mutateForSpot(pod, workloadsv1.FallbackActionFail, policy)
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFail, policy)
 			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{ComputeClassLabelKey: "spot-first"}))
 			Expect(pod.Spec.NodeSelector).NotTo(HaveKey(SpotLabelKey))
 			Expect(pod.Spec.Tolerations).To(ContainElement(corev1.Toleration{
@@ -233,7 +321,7 @@ var _ = Describe("Pod placement helpers", func() {
 			preset.Spec.Tolerations = []corev1.Toleration{{
 				Key: ComputeClassLabelKey, Operator: corev1.TolerationOpEqual, Value: "stale", Effect: corev1.TaintEffectNoSchedule,
 			}}
-			mutateForSpot(preset, workloadsv1.FallbackActionFail, policy)
+			mutateForSpot(preset, workloadsv1alpha1.FallbackActionFail, policy)
 			Expect(preset.Spec.NodeSelector).To(Equal(map[string]string{ComputeClassLabelKey: "user-choice"}))
 			Expect(preset.Spec.Tolerations).To(ContainElement(corev1.Toleration{
 				Key: ComputeClassLabelKey, Operator: corev1.TolerationOpEqual, Value: "user-choice", Effect: corev1.TaintEffectNoSchedule,
@@ -242,12 +330,12 @@ var _ = Describe("Pod placement helpers", func() {
 		})
 
 		It("uses gke-provisioning preference and omits machine-family required affinity when FallbackToOnDemand has CustomComputeClass", func() {
-			policy := newSpotPolicy(workloadsv1.GKESpotPlacementPolicySpec{
+			policy := newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{
 				CustomComputeClass:             "spot-first",
 				FallbackAllowedMachineFamilies: []string{"e2"},
 			})
 			pod := newIncomingPod()
-			mutateForSpot(pod, workloadsv1.FallbackActionFallbackToOnDemand, policy)
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFallbackToOnDemand, policy)
 
 			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{ComputeClassLabelKey: "spot-first"}))
 			Expect(pod.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution).To(Equal([]corev1.PreferredSchedulingTerm{{
@@ -270,15 +358,15 @@ var _ = Describe("Pod placement helpers", func() {
 					},
 				},
 			}
-			policy := newSpotPolicy(workloadsv1.GKESpotPlacementPolicySpec{
+			policy := newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{
 				FallbackAllowedMachineFamilies: []string{"a3"},
-				FallbackReservation: &workloadsv1.FallbackReservationPolicy{
+				FallbackReservation: &gkev1.FallbackReservationPolicy{
 					Name:    "ml-a3-res",
 					Project: "shared-host-proj",
 				},
 			})
 
-			mutateForSpot(pod, workloadsv1.FallbackActionFallbackToOnDemand, policy)
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFallbackToOnDemand, policy)
 
 			kueueReq := corev1.NodeSelectorRequirement{Key: "kueue.x-k8s.io/pool", Operator: corev1.NodeSelectorOpIn, Values: []string{"gpu-pool"}}
 			Expect(requiredTerms(pod)).To(Equal([]corev1.NodeSelectorTerm{
@@ -302,13 +390,13 @@ var _ = Describe("Pod placement helpers", func() {
 
 		It("prefers a specific GKE reservation without project when project is omitted and leaves required terms unrestricted", func() {
 			pod := newIncomingPod()
-			policy := newSpotPolicy(workloadsv1.GKESpotPlacementPolicySpec{
-				FallbackReservation: &workloadsv1.FallbackReservationPolicy{
+			policy := newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{
+				FallbackReservation: &gkev1.FallbackReservationPolicy{
 					Name: "ml-a3-res",
 				},
 			})
 
-			mutateForSpot(pod, workloadsv1.FallbackActionFallbackToOnDemand, policy)
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFallbackToOnDemand, policy)
 
 			Expect(requiredTerms(pod)).To(BeEmpty())
 			Expect(preferredTerms(pod)).To(Equal([]corev1.PreferredSchedulingTerm{
@@ -323,14 +411,14 @@ var _ = Describe("Pod placement helpers", func() {
 
 		It("combines customComputeClass with fallbackReservation preference on fallback", func() {
 			pod := newIncomingPod()
-			policy := newSpotPolicy(workloadsv1.GKESpotPlacementPolicySpec{
+			policy := newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{
 				CustomComputeClass: "spot-gpu-class",
-				FallbackReservation: &workloadsv1.FallbackReservationPolicy{
+				FallbackReservation: &gkev1.FallbackReservationPolicy{
 					Name: "ml-a3-res",
 				},
 			})
 
-			mutateForSpot(pod, workloadsv1.FallbackActionFallbackToOnDemand, policy)
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFallbackToOnDemand, policy)
 
 			Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(ComputeClassLabelKey, "spot-gpu-class"))
 			Expect(requiredTerms(pod)).To(BeEmpty())
@@ -340,102 +428,17 @@ var _ = Describe("Pod placement helpers", func() {
 
 		It("ignores FallbackReservation when fallback action is Fail", func() {
 			pod := newIncomingPod()
-			policy := newSpotPolicy(workloadsv1.GKESpotPlacementPolicySpec{
-				FallbackReservation: &workloadsv1.FallbackReservationPolicy{
+			policy := newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{
+				FallbackReservation: &gkev1.FallbackReservationPolicy{
 					Name: "ml-a3-res",
 				},
 			})
 
-			mutateForSpot(pod, workloadsv1.FallbackActionFail, policy)
+			mutateForSpot(pod, workloadsv1alpha1.FallbackActionFail, policy)
 
 			Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(SpotLabelKey, SpotLabelValue))
 			Expect(requiredTerms(pod)).To(BeEmpty())
 			Expect(preferredTerms(pod)).To(BeEmpty())
-		})
-	})
-
-	Context("Pod state inspection", func() {
-		var testCtx context.Context
-
-		BeforeEach(func() {
-			testCtx = context.Background()
-		})
-
-		It("counts only active Pods selected by the WorkloadClass", func() {
-			wlc := newWorkloadClass(&workloadsv1.CapacityStrategy{}, nil)
-			succeeded := newExistingPod("batch-done", "spot-node", true)
-			succeeded.Status.Phase = corev1.PodSucceeded
-			unselected := newExistingPod("other", "spot-node", true)
-			unselected.Labels = map[string]string{"app": "other"}
-
-			d := newDefaulter(
-				newExistingPod("batch-0", "spot-node", true),
-				newExistingPod("batch-1", "od-node", false),
-				newExistingPod("batch-pending", "", true), // unscheduled but targeted for Spot
-				succeeded, unselected,
-				newNode("spot-node", true), newNode("od-node", false),
-			)
-
-			spot, total := d.countExistingWorkloadClassPods(testCtx, newIncomingPod(), wlc)
-			Expect(spot).To(Equal(2))
-			Expect(total).To(Equal(3))
-		})
-
-		It("counts every Pod in the namespace for the namespace-enforced WorkloadClass, regardless of its PodSelector", func() {
-			wlc := newWorkloadClass(&workloadsv1.CapacityStrategy{}, nil)
-			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-				Name: testNamespace, Labels: map[string]string{"workloads.gke.io/enforced-class": testWLCName},
-			}}
-			// Not matched by the WorkloadClass's app=batch selector, but it belongs to the namespace's enforced WorkloadClass.
-			unlabeled := newExistingPod("other", "spot-node", true)
-			unlabeled.Labels = map[string]string{"app": "other"}
-
-			d := newDefaulter(
-				ns,
-				newExistingPod("batch-0", "spot-node", true),
-				unlabeled,
-				newNode("spot-node", true),
-			)
-
-			spot, total := d.countExistingWorkloadClassPods(testCtx, newIncomingPod(), wlc)
-			Expect(spot).To(Equal(2))
-			Expect(total).To(Equal(2))
-		})
-
-		It("detects fallback from the InFallback condition", func() {
-			wlc := newWorkloadClass(&workloadsv1.CapacityStrategy{}, []metav1.Condition{
-				{Type: workloadsv1.ConditionTypeInFallback, Status: metav1.ConditionTrue, Reason: workloadsv1.ReasonFallbackActive},
-			})
-			Expect(newDefaulter().isWorkloadInFallback(testCtx, newIncomingPod(), wlc, nil)).To(BeTrue())
-		})
-
-		It("detects fallback when a Spot-targeted Pod runs on an On-Demand node", func() {
-			wlc := newWorkloadClass(&workloadsv1.CapacityStrategy{}, nil)
-			d := newDefaulter(newExistingPod("batch-0", "od-node", true), newNode("od-node", false))
-			Expect(d.isWorkloadInFallback(testCtx, newIncomingPod(), wlc, nil)).To(BeTrue())
-		})
-
-		It("does not report fallback when Spot-targeted Pods run on matching prepaid reservation nodes", func() {
-			wlc := newWorkloadClass(&workloadsv1.CapacityStrategy{}, nil)
-			policy := newSpotPolicy(workloadsv1.GKESpotPlacementPolicySpec{
-				FallbackReservation: &workloadsv1.FallbackReservationPolicy{Name: "ml-a3-res", Project: "host-proj"},
-			})
-			resNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
-				Name: "res-node",
-				Labels: map[string]string{
-					ReservationAffinityLabelKey: "specific",
-					ReservationNameLabelKey:     "ml-a3-res",
-					ReservationProjectLabelKey:  "host-proj",
-				},
-			}}
-			d := newDefaulter(newExistingPod("batch-0", "res-node", true), resNode)
-			Expect(d.isWorkloadInFallback(testCtx, newIncomingPod(), wlc, policy)).To(BeFalse())
-		})
-
-		It("does not report fallback when Spot-targeted Pods run on Spot nodes", func() {
-			wlc := newWorkloadClass(&workloadsv1.CapacityStrategy{}, nil)
-			d := newDefaulter(newExistingPod("batch-0", "spot-node", true), newNode("spot-node", true))
-			Expect(d.isWorkloadInFallback(testCtx, newIncomingPod(), wlc, nil)).To(BeFalse())
 		})
 	})
 })

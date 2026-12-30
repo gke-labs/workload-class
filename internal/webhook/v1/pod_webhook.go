@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,25 +18,42 @@ package v1
 
 import (
 	"context"
+	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/internal/utils"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 // podlog is for logging in this package.
 var podlog = logf.Log.WithName("pod-resource")
 
 // SetupPodWebhookWithManager registers the webhook for Pod in the manager.
+//
+// It also registers the informers that the webhook reads on every Pod admission, so that they start and sync with the
+// manager rather than lazily on the first admission request.
 func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
+	for _, obj := range []client.Object{
+		&corev1.Namespace{},
+		&corev1.Pod{},
+		&corev1.Node{},
+		&workloadsv1alpha1.WorkloadClass{},
+		&workloadsv1alpha1.WorkloadClassGuardrail{},
+		&gkev1.GKESpotPlacementPolicy{},
+	} {
+		if _, err := mgr.GetCache().GetInformer(context.Background(), obj, cache.BlockUntilSynced(false)); err != nil {
+			return fmt.Errorf("failed to register informer for %T: %w", obj, err)
+		}
+	}
 	return ctrl.NewWebhookManagedBy(mgr, &corev1.Pod{}).
 		WithDefaulter(&PodPlacementDefaulter{
 			Client:   mgr.GetClient(),
@@ -46,11 +63,12 @@ func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// +kubebuilder:webhook:path=/mutate-pod-placement,mutating=true,failurePolicy=fail,sideEffects=None,groups="",resources=pods,verbs=create,versions=v1,name=mpod-v1.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/mutate-pod-placement,mutating=true,failurePolicy=ignore,sideEffects=NoneOnDryRun,groups="",resources=pods,verbs=create,versions=v1,name=mpod-placement.workloads.gke.io,admissionReviewVersions=v1
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="";events.k8s.io,resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups=workloads.gke.io,resources=workloadclasses;gkespotplacementpolicies;workloadclassguardrails,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses;workloadclassguardrails,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workloads.gke.io,resources=gkespotplacementpolicies,verbs=get;list;watch
 
 // PodPlacementDefaulter mutates Pods on creation based on their best-matching WorkloadClass placement policy.
 type PodPlacementDefaulter struct {
@@ -58,109 +76,55 @@ type PodPlacementDefaulter struct {
 	Recorder events.EventRecorder
 }
 
-// Default implements webhook.CustomDefaulter so a webhook will be registered for the Kind Pod.
-//
-// The Pod's placement is derived from its best-matching WorkloadClass's CapacityStrategy:
-//   - If the WorkloadClass references a GKESpotPlacementPolicy, the policy must be attached
-//     (PlacementPluginAttached=True) and its GKE-specific refinements (custom compute class, fallback
-//     machine families, reversion behavior) are applied on top of the CapacityStrategy.
-//   - If the WorkloadClass has no InfrastructureProfileRef, the CapacityStrategy is applied with GKE
-//     defaults (no compute class or machine family restrictions; reversion treated as Lazy).
-//   - If the WorkloadClass references a different infrastructure profile kind, the Pod is left to that
-//     profile's placement plugin and is not mutated.
-//
-// The webhook fails open: if the WorkloadClass or GKESpotPlacementPolicy cannot be resolved, or the
-// WorkloadClass is not ready, the Pod is admitted unmodified. Because the webhook uses
-// failurePolicy=fail, returning an error here would block Pod creation.
+// Default applies GKE placement only when the governing WorkloadClass explicitly references
+// an attached GKESpotPlacementPolicy. Unresolved, invalid or stale policies fail open so that
+// this plugin never blocks Pod creation or claims another provider's workload.
 func (d *PodPlacementDefaulter) Default(ctx context.Context, pod *corev1.Pod) error {
 	log := podlog.WithValues("pod", podName(pod), "namespace", pod.Namespace)
-
-	bestWLC, err := utils.FindBestMatchWorkloadClass(ctx, d.Client, d.Recorder, pod)
+	wc, err := utils.BestMatchWorkloadClass(ctx, d.Client, pod)
 	if err != nil {
-		log.Error(err, "Failed to get best-matching WorkloadClass for Pod; Pod will not be mutated")
+		log.Error(err, "Failed to look up WorkloadClass for Pod")
 		return nil
 	}
-	if bestWLC == nil {
-		log.V(1).Info("No best-matching WorkloadClass found for Pod; Pod will not be mutated")
+	if !utils.IsGKESpotManaged(wc) {
 		return nil
 	}
-	log = log.WithValues("workloadClass", bestWLC.Name)
-
-	if bestWLC.Spec.CapacityStrategy == nil {
-		log.V(1).Info("WorkloadClass has no CapacityStrategy; Pod will not be mutated")
-		return nil
-	}
-
-	ipr := bestWLC.Spec.InfrastructureProfileRef
-	usesSpotPolicy := utils.ReferencesGKESpotPlacementPolicy(ipr)
-	if ipr != nil && !usesSpotPolicy {
-		log.V(1).Info("WorkloadClass references a different infrastructure profile; Pod will not be mutated", "kind", ipr.Kind, "group", ipr.Group)
-		return nil
-	}
-
-	// Only mutate once the controllers have confirmed the WorkloadClass placement configuration is valid
-	// against guardrails (using PlacementValidated, falling back to Validated) and, when a
-	// GKESpotPlacementPolicy is referenced, that it has attached. A WorkloadClass that is only flagged for
-	// an overlapping PodSelector (SelectorOverlap) is still valid against guardrails, because each Pod
-	// resolves to a single best match. Missing, Unknown, or stale-generation conditions are treated as not ready.
-	placementCond := utils.PlacementValidatedCondition(bestWLC)
-	switch {
-	case placementCond == nil:
-		log.Info("WorkloadClass condition is not set; Pod will not be mutated", "condition", workloadsv1.ConditionTypePlacementValidated)
-		return nil
-	case !utils.IsValidated(placementCond):
-		log.Info("WorkloadClass condition is not True; Pod will not be mutated", "condition", placementCond.Type, "reason", placementCond.Reason, "message", placementCond.Message)
-		return nil
-	case bestWLC.Generation > 0 && placementCond.ObservedGeneration != bestWLC.Generation:
-		log.Info("WorkloadClass condition is stale; Pod will not be mutated", "condition", placementCond.Type,
-			"observedGeneration", placementCond.ObservedGeneration, "generation", bestWLC.Generation)
-		return nil
-	}
-	if usesSpotPolicy {
-		c := meta.FindStatusCondition(bestWLC.Status.Conditions, workloadsv1.ConditionTypePlacementPluginAttached)
-		switch {
-		case c == nil:
-			log.Info("WorkloadClass condition is not set; Pod will not be mutated", "condition", workloadsv1.ConditionTypePlacementPluginAttached)
-			return nil
-		case c.Status != metav1.ConditionTrue:
-			log.Info("WorkloadClass condition is not True; Pod will not be mutated", "condition", workloadsv1.ConditionTypePlacementPluginAttached, "reason", c.Reason, "message", c.Message)
-			return nil
-		case bestWLC.Generation > 0 && c.ObservedGeneration != bestWLC.Generation:
-			log.Info("WorkloadClass condition is stale; Pod will not be mutated", "condition", workloadsv1.ConditionTypePlacementPluginAttached,
-				"observedGeneration", c.ObservedGeneration, "generation", bestWLC.Generation)
+	log = log.WithValues("workloadClass", wc.Name)
+	for _, condition := range []string{workloadsv1alpha1.ConditionTypePlacementValidated, workloadsv1alpha1.ConditionTypePlacementPluginAttached} {
+		if !currentAndTrue(wc.Status.Conditions, condition, wc.Generation) {
+			log.V(1).Info("WorkloadClass placement is not ready", "condition", condition)
 			return nil
 		}
 	}
 
-	var spotPolicy *workloadsv1.GKESpotPlacementPolicy
-	if usesSpotPolicy {
-		spotPolicy, err = d.fetchSpotPlacementPolicy(ctx, ipr)
-		if err != nil {
-			log.Error(err, "Failed to get GKESpotPlacementPolicy; Pod will not be mutated", "gkeSpotPlacementPolicy", ipr.Name)
-			return nil
-		}
-		log = log.WithValues("gkeSpotPlacementPolicy", spotPolicy.Name)
-	}
-
-	if err := d.mutatePodPlacement(ctx, pod, bestWLC, spotPolicy); err != nil {
-		log.Error(err, "Failed to compute Pod placement; Pod will not be mutated")
+	name := wc.Spec.InfrastructureProfileRef.Name
+	log = log.WithValues("gkeSpotPlacementPolicy", name)
+	policy := &gkev1.GKESpotPlacementPolicy{}
+	if err := d.Client.Get(ctx, client.ObjectKey{Name: name}, policy); err != nil {
+		log.Error(err, "Failed to get GKESpotPlacementPolicy")
 		return nil
 	}
-
-	log.Info("Mutated Pod placement", "targetSpot", utils.IsPodTargetedForSpot(pod))
+	// Editing a policy does not change the WorkloadClass generation. Do not apply a new
+	// policy spec until its controller has validated that generation against guardrails.
+	if !policy.DeletionTimestamp.IsZero() || !currentAndTrue(policy.Status.Conditions, workloadsv1alpha1.ConditionTypeValidated, policy.Generation) {
+		log.V(1).Info("GKESpotPlacementPolicy is not ready")
+		return nil
+	}
+	if err := d.mutatePodPlacement(ctx, pod, wc, policy); err != nil {
+		log.Error(err, "Failed to compute Pod placement")
+		return nil
+	}
+	log.V(1).Info("Mutated Pod placement", "targetSpot", utils.IsPodTargetedForSpot(pod))
 	return nil
 }
 
-func (d *PodPlacementDefaulter) fetchSpotPlacementPolicy(ctx context.Context, ipr *workloadsv1.InfrastructureProfileReference) (*workloadsv1.GKESpotPlacementPolicy, error) {
-	spotPlacementPolicy := &workloadsv1.GKESpotPlacementPolicy{}
-	if err := d.Client.Get(ctx, types.NamespacedName{Name: ipr.Name}, spotPlacementPolicy); err != nil {
-		return nil, err
-	}
-	return spotPlacementPolicy, nil
+func currentAndTrue(conditions []metav1.Condition, name string, generation int64) bool {
+	c := meta.FindStatusCondition(conditions, name)
+	return c != nil && c.Status == metav1.ConditionTrue && c.ObservedGeneration == generation
 }
 
 // mutatePodPlacement applies Spot or On-Demand placement to the Pod based on the WorkloadClass
-// CapacityStrategy and, if referenced, the GKESpotPlacementPolicy (spotPolicy may be nil):
+// CapacityStrategy and its GKESpotPlacementPolicy:
 //   - Type OnDemand: the Pod is pinned to On-Demand nodes.
 //   - Reversion None + FallbackToOnDemand + workload already in fallback: the Pod stays on On-Demand.
 //   - SpotRatio < 100%: the Pod is placed on Spot while the existing Spot count is below SpotRatio of the
@@ -168,15 +132,15 @@ func (d *PodPlacementDefaulter) fetchSpotPlacementPolicy(ctx context.Context, ip
 //   - Otherwise the Pod targets Spot, either strictly (Fail) or preferentially (FallbackToOnDemand). A
 //     FallbackToOnDemand Pod is downgraded to Fail when the workload is in fallback and a guardrail
 //     maxFallbackRatio would be exceeded (see fallbackBudgetExhausted).
-func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *corev1.Pod, wlc *workloadsv1.WorkloadClass, spotPolicy *workloadsv1.GKESpotPlacementPolicy) error {
+func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *corev1.Pod, wlc *workloadsv1alpha1.WorkloadClass, spotPolicy *gkev1.GKESpotPlacementPolicy) error {
 	cs := wlc.Spec.CapacityStrategy
 
 	// wlc comes from the informer cache, so defaults are applied to locals rather than written back into it.
 	csType := cs.Type
 	if csType == "" {
-		csType = workloadsv1.SpotPlacementTypeSpot
+		csType = workloadsv1alpha1.SpotPlacementTypeSpot
 	}
-	if csType == workloadsv1.SpotPlacementTypeOnDemand {
+	if csType == workloadsv1alpha1.SpotPlacementTypeOnDemand {
 		mutateForOnDemand(pod)
 		return nil
 	}
@@ -190,19 +154,14 @@ func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *cor
 		return nil
 	}
 
-	fallbackAction := cs.FallbackAction
+	fallbackAction := cs.Action
 	if fallbackAction == "" {
-		fallbackAction = workloadsv1.FallbackActionFail
+		fallbackAction = workloadsv1alpha1.FallbackActionFail
 	}
 
-	// Without a GKESpotPlacementPolicy there is no reversion configuration; treat it as Lazy so new Pods
-	// target Spot again (no fallback stickiness). With a policy, an unset action defaults to None.
-	reversionAction := workloadsv1.LazyReversionAction
-	if spotPolicy != nil {
-		reversionAction = spotPolicy.Spec.Reversion.Action
-		if reversionAction == "" {
-			reversionAction = workloadsv1.NoneReversionAction
-		}
+	reversionAction := spotPolicy.Spec.Reversion.Action
+	if reversionAction == "" {
+		reversionAction = gkev1.NoneReversionAction
 	}
 
 	var (
@@ -220,16 +179,16 @@ func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *cor
 
 	// If reversion action is None and the workload has already fallen back to On-Demand,
 	// keep new/recreated Pods on On-Demand permanently after fallback.
-	if reversionAction == workloadsv1.NoneReversionAction &&
-		fallbackAction == workloadsv1.FallbackActionFallbackToOnDemand {
-		inFallback := meta.IsStatusConditionTrue(wlc.Status.Conditions, workloadsv1.ConditionTypeInFallback)
+	if reversionAction == gkev1.NoneReversionAction &&
+		fallbackAction == workloadsv1alpha1.FallbackActionFallbackToOnDemand {
+		inFallback := currentAndTrue(wlc.Status.Conditions, workloadsv1alpha1.ConditionTypeInFallback, wlc.Generation)
 		if !inFallback {
 			c, err := getCounts()
 			if err != nil {
-				podlog.Error(err, "Failed to list Pods to determine fallback state", "workloadClass", wlc.Name, "namespace", pod.Namespace)
-			} else {
-				inFallback = c.fallback > 0
+				// Fail open: admit the Pod unmodified rather than guess the fallback state.
+				return fmt.Errorf("failed to list Pods to determine fallback state: %w", err)
 			}
+			inFallback = c.fallback > 0
 		}
 		if inFallback {
 			mutateForOnDemand(pod)
@@ -240,7 +199,8 @@ func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *cor
 	if spotRatio < 100 {
 		c, err := getCounts()
 		if err != nil {
-			podlog.Error(err, "Failed to list Pods to compute Spot ratio", "workloadClass", wlc.Name, "namespace", pod.Namespace)
+			// Fail open: zero-valued counts would always choose Spot, so admit the Pod unmodified instead.
+			return fmt.Errorf("failed to list Pods to compute Spot ratio: %w", err)
 		}
 		if !utils.ShouldUseSpot(c.effectiveSpot, c.total, spotRatio) {
 			mutateForOnDemand(pod)
@@ -250,8 +210,8 @@ func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *cor
 
 	// Guardrail maxFallbackRatio: once the workload is in fallback and the On-Demand budget is used up, new
 	// Pods must wait for Spot rather than add to the fallback footprint.
-	if fallbackAction == workloadsv1.FallbackActionFallbackToOnDemand && d.fallbackBudgetExhausted(ctx, pod, wlc, getCounts) {
-		fallbackAction = workloadsv1.FallbackActionFail
+	if fallbackAction == workloadsv1alpha1.FallbackActionFallbackToOnDemand && d.fallbackBudgetExhausted(ctx, pod, wlc, getCounts) {
+		fallbackAction = workloadsv1alpha1.FallbackActionFail
 	}
 
 	mutateForSpot(pod, fallbackAction, spotPolicy)

@@ -2,9 +2,9 @@ apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
   labels:
-    app.kubernetes.io/name: workload-class
+    app.kubernetes.io/name: gke-spot
     app.kubernetes.io/managed-by: kustomize
   name: selfsigned-issuer
-  namespace: cert-manager
+  namespace: system
 spec:
   selfSigned: {}

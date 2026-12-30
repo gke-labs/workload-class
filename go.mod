@@ -10,6 +10,7 @@ require (
 	k8s.io/apimachinery v0.35.0
 	k8s.io/client-go v0.35.0
 	sigs.k8s.io/controller-runtime v0.23.3
+	sigs.k8s.io/workload-class v0.0.0-20261229161737-df3358bf2841
 	sigs.k8s.io/yaml v1.6.0
 )
 
@@ -97,3 +98,7 @@ require (
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.2-0.20260122202528-d9cc6641c482 // indirect
 )
+
+// TODO: Drop this draft-only pin once kubernetes-sigs/workload-class#42 lands.
+// Go cannot resolve the unmerged PR head via the upstream module yet.
+replace sigs.k8s.io/workload-class v0.0.0-20261229161737-df3358bf2841 => github.com/orizabal/workload-class v0.0.0-20261229161737-df3358bf2841

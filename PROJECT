@@ -2,15 +2,11 @@
 # This file is used to track the info used to scaffold your project
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
-cliVersion: 4.13.1
+cliVersion: 4.14.0
 domain: gke.io
 layout:
 - go.kubebuilder.io/v4
-plugins:
-  helm.kubebuilder.io/v2-alpha:
-    manifests: dist/install.yaml
-    output: dist
-projectName: workload-class
+projectName: gke-spot
 repo: github.com/gke-labs/workload-class
 resources:
 - api:
@@ -18,24 +14,8 @@ resources:
   controller: true
   domain: gke.io
   group: workloads
-  kind: WorkloadClass
-  path: github.com/gke-labs/workload-class/api/v1
-  version: v1
-- api:
-    crdVersion: v1
-  controller: true
-  domain: gke.io
-  group: workloads
-  kind: WorkloadClassGuardrail
-  path: github.com/gke-labs/workload-class/api/v1
-  version: v1
-  webhooks:
-    validation: true
-    webhookVersion: v1
-- controller: true
-  domain: gke.io
-  group: workloads
   kind: GKESpotPlacementPolicy
+  path: github.com/gke-labs/workload-class/api/v1
   version: v1
 - core: true
   group: core
@@ -45,5 +25,24 @@ resources:
   webhooks:
     defaulting: true
     defaultingPath: /mutate-pod-placement
+    webhookVersion: v1
+- controller: true
+  domain: x-k8s.io
+  external: true
+  group: workloads
+  kind: WorkloadClass
+  module: sigs.k8s.io/workload-class
+  path: sigs.k8s.io/workload-class/api/v1alpha1
+  version: v1alpha1
+- domain: x-k8s.io
+  external: true
+  group: workloads
+  kind: WorkloadClassGuardrail
+  module: sigs.k8s.io/workload-class
+  path: sigs.k8s.io/workload-class/api/v1alpha1
+  version: v1alpha1
+  webhooks:
+    validation: true
+    validationPath: /validate-workloads-x-k8s-io-v1alpha1-workloadclassguardrail
     webhookVersion: v1
 version: "3"

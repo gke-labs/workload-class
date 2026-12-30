@@ -1,7 +1,7 @@
 //go:build e2e
 
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -32,8 +32,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/test/utils"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 // These specs exercise the runtime half of the gke-spot-placement plugin (GKESpotPlacementReconciler) and the
@@ -44,9 +45,8 @@ import (
 //     On-Demand node throughout, so Pods that prefer Spot land on it and become fallback Pods.
 //   - Workloads are Deployments (pause image), so evicted Pods are recreated by a controller and go back
 //     through the webhook, like in production.
-//   - WorkloadClasses only set maxNonDisruptionDurationDays (see newRuntimeWorkloadClass). Without
-//     allowedDisruptionWindows they are always in an allowed window, so maintenance readiness is Ready, the PDB
-//     the core controller creates allows 100% unavailable, and the disruption webhook admits evictions.
+//   - The upstream controller validates disruption constraints independently. With no disruption windows
+//     and a compliant maxNonDisruptionDurationDays, Validated and MaintenanceAllowed permit reversion.
 //
 // Not covered here: reversion stopping once the Spot share meets spotRatio. With a single node that is
 // either Spot or On-Demand, a workload cannot have Pods on both at once, so that path is unit-tested only.
@@ -57,13 +57,13 @@ const (
 	autoscalerStatusName = "cluster-autoscaler-status"
 
 	// runtimeGuardrailTmpl is a baseline guardrail whose placement block is filled in per spec.
-//
-// Its disruption constraints must not invalidate the runtime WorkloadClasses: unset WorkloadClass fields don't
-// comply with a guardrail that limits them, so it doesn't restrict daysOfWeek (the WorkloadClasses have no
-// disruption windows, which allows every day), and runtimeMaxNonDisruptionDays is shared with
-// newRuntimeWorkloadClass.
+	//
+	// Its disruption constraints must not invalidate the runtime WorkloadClasses: unset WorkloadClass fields don't
+	// comply with a guardrail that limits them, so it doesn't restrict daysOfWeek (the WorkloadClasses have no
+	// disruption windows, which allows every day), and runtimeMaxNonDisruptionDays is shared with
+	// newRuntimeWorkloadClass.
 	runtimeGuardrailTmpl = `
-apiVersion: workloads.gke.io/v1
+apiVersion: workloads.x-k8s.io/v1alpha1
 kind: WorkloadClassGuardrail
 metadata:
   name: default
@@ -72,7 +72,6 @@ spec:
     disruption:
       maxAllowedWindows: 2
       maxNonDisruptionDurationDays: %d
-  pluginConstraints:
     placement:
       - name: gke-spot-placement
         parameters:
@@ -117,7 +116,8 @@ nodeGroups:
 }
 
 func clearSpotCapacity() {
-	_, _ = utils.Run(exec.Command("kubectl", "delete", "configmap", autoscalerStatusName, "-n", autoscalerStatusNS, "--ignore-not-found"))
+	_, _ = utils.Run(exec.Command(
+		"kubectl", "delete", "configmap", autoscalerStatusName, "-n", autoscalerStatusNS, "--ignore-not-found"))
 }
 
 // runtimeMaxNonDisruptionDays is the guardrail limit and WorkloadClass value for maxNonDisruptionDurationDays.
@@ -127,19 +127,19 @@ const runtimeMaxNonDisruptionDays = 30
 // newRuntimeWorkloadClass returns a WorkloadClass in runtimeNS selecting app=<app> that references the e2e policy.
 // It sets maxNonDisruptionDurationDays so that it complies with runtimeGuardrailTmpl, and leaves out disruption
 // windows so that evictions are always allowed.
-func newRuntimeWorkloadClass(app string, cs *workloadsv1.CapacityStrategy) *workloadsv1.WorkloadClass {
+func newRuntimeWorkloadClass(app string, cs *workloadsv1alpha1.CapacityStrategy) *workloadsv1alpha1.WorkloadClass {
 	wc := newPlacementWorkloadClass(app, cs, withSpotPolicyRef())
 	wc.Namespace = runtimeNS
 	wc.Spec.DisruptionPolicy.MaxNonDisruptionDurationDays = runtimeMaxNonDisruptionDays
 	return wc
 }
 
-func runtimePod(app string, opts ...podOpt) *corev1.Pod {
-	return newPlacementPod(app, append([]podOpt{inNamespace(runtimeNS)}, opts...)...)
+func runtimePod(app string) *corev1.Pod {
+	return newPlacementPod(app, inNamespace(runtimeNS))
 }
 
-func fallbackStrategy() *workloadsv1.CapacityStrategy {
-	return &workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}
+func fallbackStrategy() *workloadsv1alpha1.CapacityStrategy {
+	return &workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFallbackToOnDemand}
 }
 
 // e2eMinDurationOnFallback is the minDurationOnFallback used by specs that expect Active reversion to evict
@@ -152,15 +152,26 @@ func fallbackStrategy() *workloadsv1.CapacityStrategy {
 // cross it well within the eviction timeout.
 var e2eMinDurationOnFallback = &metav1.Duration{Duration: 30 * time.Second}
 
-func activePolicy(minDurationOnFallback *metav1.Duration) *workloadsv1.GKESpotPlacementPolicy {
-	return newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{
-		Reversion: workloadsv1.SpotReversionPolicy{Action: workloadsv1.ActiveReversionAction, MinDurationOnFallback: minDurationOnFallback},
+// waitPastMinDurationOnFallback waits until fallback Pods that are already running have been on fallback for longer
+// than e2eMinDurationOnFallback, so that a following check that they are not evicted shows that something other
+// than the floor (e.g. Spot capacity being unavailable) is what blocks the eviction.
+func waitPastMinDurationOnFallback() {
+	By(fmt.Sprintf("waiting %s for the fallback Pods to cross minDurationOnFallback", e2eMinDurationOnFallback.Duration))
+	time.Sleep(e2eMinDurationOnFallback.Duration)
+}
+
+func activePolicy(minDurationOnFallback *metav1.Duration) *gkev1.GKESpotPlacementPolicy {
+	return newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
+		Reversion: gkev1.SpotReversionPolicy{
+			Action:                gkev1.ActiveReversionAction,
+			MinDurationOnFallback: minDurationOnFallback,
+		},
 	})
 }
 
-func lazyPolicy() *workloadsv1.GKESpotPlacementPolicy {
-	return newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{
-		Reversion: workloadsv1.SpotReversionPolicy{Action: workloadsv1.LazyReversionAction},
+func lazyPolicy() *gkev1.GKESpotPlacementPolicy {
+	return newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
+		Reversion: gkev1.SpotReversionPolicy{Action: gkev1.LazyReversionAction},
 	})
 }
 
@@ -226,7 +237,7 @@ func listAppPods(app string) ([]podSummary, error) {
 	return pods, nil
 }
 
-func podNames(pods []podSummary) []string {
+func podSummaryNames(pods []podSummary) []string {
 	names := make([]string, 0, len(pods))
 	for _, p := range pods {
 		names = append(names, p.Name)
@@ -248,7 +259,7 @@ func waitForFallbackPods(app, node string, n int) []string {
 			g.Expect(p.NodeName).To(Equal(node), "pod %s", p.Name)
 			g.Expect(p.Spot).To(BeTrue(), "pod %s should carry the Spot toleration", p.Name)
 		}
-		names = podNames(pods)
+		names = podSummaryNames(pods)
 	}, 3*time.Minute, 2*time.Second).Should(Succeed())
 	return names
 }
@@ -259,7 +270,7 @@ func expectPodsUnchanged(app string, names []string) {
 	Consistently(func(g Gomega) {
 		pods, err := listAppPods(app)
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(podNames(pods)).To(ConsistOf(names))
+		g.Expect(podSummaryNames(pods)).To(ConsistOf(names))
 	}, consistentlyDuration, consistentlyInterval).Should(Succeed())
 }
 
@@ -270,7 +281,7 @@ func expectPodsEvicted(app string, names []string, n int, within time.Duration) 
 		pods, err := listAppPods(app)
 		g.Expect(err).NotTo(HaveOccurred())
 		for _, old := range names {
-			g.Expect(podNames(pods)).NotTo(ContainElement(old), "pod %s should have been evicted", old)
+			g.Expect(podSummaryNames(pods)).NotTo(ContainElement(old), "pod %s should have been evicted", old)
 		}
 		g.Expect(pods).To(HaveLen(n))
 	}, within, 2*time.Second).Should(Succeed())
@@ -280,23 +291,6 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 	var runtimeNode string
 
 	BeforeAll(func() {
-		By("creating manager namespace")
-		_, err := utils.Run(exec.Command("kubectl", "create", "ns", namespace))
-		Expect(err).NotTo(HaveOccurred(), "Failed to create namespace")
-
-		By("labeling the namespace to enforce the restricted security policy")
-		_, err = utils.Run(exec.Command("kubectl", "label", "--overwrite", "ns", namespace,
-			"pod-security.kubernetes.io/enforce=restricted"))
-		Expect(err).NotTo(HaveOccurred())
-
-		By("installing CRDs")
-		_, err = utils.Run(exec.Command("make", "install"))
-		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
-
-		By("deploying the controller-manager")
-		_, err = utils.Run(exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage)))
-		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
-
 		By("creating the test namespace")
 		// A previous run's namespace may still be terminating; retry until it can be created.
 		Eventually(func() error {
@@ -321,27 +315,21 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 		By("cleaning up test resources")
 		clearSpotCapacity()
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", runtimeNS, "--ignore-not-found"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "gkespotplacementpolicy", placementPolicyName, "--ignore-not-found"))
+		_, _ = utils.Run(exec.Command(
+			"kubectl", "delete", "gkespotplacementpolicy", placementPolicyName, "--ignore-not-found"))
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclassguardrail", "default", "--ignore-not-found"))
-
-		By("undeploying the controller-manager")
-		_, _ = utils.Run(exec.Command("make", "undeploy"))
-
-		By("uninstalling CRDs")
-		_, _ = utils.Run(exec.Command("make", "uninstall"))
-
-		By("removing manager namespace")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", namespace, "--ignore-not-found"))
 	})
 
 	AfterEach(func() {
 		if CurrentSpecReport().Failed() {
 			By("Fetching controller manager pod logs")
-			if out, err := utils.Run(exec.Command("kubectl", "logs", "-n", namespace, "-l", "control-plane=controller-manager", "--tail=300")); err == nil {
+			if out, err := utils.Run(exec.Command("kubectl", "logs", "-n", namespace,
+				"-l", "app.kubernetes.io/name=gke-spot", "--tail=300")); err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", out)
 			}
 			By("Fetching WorkloadClasses and Pods")
-			if out, err := utils.Run(exec.Command("kubectl", "get", "workloadclass,pods", "-n", runtimeNS, "-o", "wide")); err == nil {
+			if out, err := utils.Run(exec.Command(
+				"kubectl", "get", "workloadclass,pods", "-n", runtimeNS, "-o", "wide")); err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "%s\n", out)
 			}
 		}
@@ -353,7 +341,8 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "pod", "--all", "-n", runtimeNS, "--grace-period=0", "--force"))
 		clearSpotCapacity()
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclass", "--all", "-n", runtimeNS))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "gkespotplacementpolicy", placementPolicyName, "--ignore-not-found"))
+		_, _ = utils.Run(exec.Command(
+			"kubectl", "delete", "gkespotplacementpolicy", placementPolicyName, "--ignore-not-found"))
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclassguardrail", "default", "--ignore-not-found"))
 		Eventually(func(g Gomega) {
 			pods, err := listAppPods("")
@@ -362,20 +351,20 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 		}).Should(Succeed())
 	})
 
-	SetDefaultEventuallyTimeout(2 * time.Minute)
-	SetDefaultEventuallyPollingInterval(2 * time.Second)
-
 	// setUpFallbackWorkload creates the policy, a FallbackToOnDemand WorkloadClass, and a Deployment of n
 	// replicas, and waits until all n Pods are running as fallback Pods on the On-Demand Kind node with
 	// InFallback=True. It returns the Pod names.
-	setUpFallbackWorkload := func(app string, policy *workloadsv1.GKESpotPlacementPolicy, cs *workloadsv1.CapacityStrategy, n int) []string {
+	setUpFallbackWorkload := func(
+		app string, policy *gkev1.GKESpotPlacementPolicy, cs *workloadsv1alpha1.CapacityStrategy, n int,
+	) []string {
 		GinkgoHelper()
 		Expect(applyObject(policy)).To(Succeed())
 		Expect(applyObject(newRuntimeWorkloadClass(app, cs))).To(Succeed())
-		expectWorkloadClassReady(app, runtimeNS, true)
+		expectWorkloadClassReady(app, runtimeNS)
+		expectWorkloadClassCondition(app, runtimeNS, workloadsv1alpha1.ConditionTypeMaintenanceAllowed, "True")
 		applyDeployment(app, int32(n))
 		names := waitForFallbackPods(app, runtimeNode, n)
-		expectWorkloadClassCondition(app, runtimeNS, workloadsv1.ConditionTypeInFallback, "True")
+		expectWorkloadClassCondition(app, runtimeNS, workloadsv1alpha1.ConditionTypeInFallback, "True")
 		return names
 	}
 
@@ -386,6 +375,7 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 			names := setUpFallbackWorkload(app, activePolicy(e2eMinDurationOnFallback), fallbackStrategy(), 2)
 
 			By("verifying nothing is evicted while Spot capacity is unavailable")
+			waitPastMinDurationOnFallback()
 			expectPodsUnchanged(app, names)
 
 			By("signalling that Spot capacity is available")
@@ -429,7 +419,8 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 			setSpotCapacity(false)
 			Expect(applyObject(lazyPolicy())).To(Succeed())
 			Expect(applyObject(newRuntimeWorkloadClass(app, fallbackStrategy()))).To(Succeed())
-			expectWorkloadClassReady(app, runtimeNS, true)
+			expectWorkloadClassReady(app, runtimeNS)
+			expectWorkloadClassCondition(app, runtimeNS, workloadsv1alpha1.ConditionTypeMaintenanceAllowed, "True")
 
 			By("verifying the budget is not enforced before any fallback")
 			Eventually(func(g Gomega) {
@@ -439,7 +430,7 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 			By("putting the workload into fallback")
 			applyDeployment(app, 1)
 			waitForFallbackPods(app, runtimeNode, 1)
-			expectWorkloadClassCondition(app, runtimeNS, workloadsv1.ConditionTypeInFallback, "True")
+			expectWorkloadClassCondition(app, runtimeNS, workloadsv1alpha1.ConditionTypeInFallback, "True")
 
 			By("verifying a new Pod is pinned to strict Spot (2 of 2 on fallback would exceed 50%)")
 			Eventually(func(g Gomega) {
@@ -448,7 +439,9 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 				g.Expect(preferredNodeTerms(pod)).To(BeEmpty())
 			}).Should(Succeed())
 
-			By("verifying a FallbackBudgetExhausted event was recorded on the WorkloadClass")
+			By("creating a real Pod so the webhook can record a FallbackBudgetExhausted event")
+			created := createExistingPod(runtimePod(app))
+			expectRequiredSpot(Default, created)
 			Eventually(func(g Gomega) {
 				out, err := utils.Run(exec.Command("kubectl", "get", "events", "-n", runtimeNS,
 					"--field-selector=reason=FallbackBudgetExhausted", "-o", "jsonpath={.items[*].involvedObject.name}"))
@@ -509,7 +502,7 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 			Consistently(func(g Gomega) {
 				pods, err := listAppPods(app)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(podNames(pods)).To(ConsistOf(names))
+				g.Expect(podSummaryNames(pods)).To(ConsistOf(names))
 			}, 20*time.Second, 2*time.Second).Should(Succeed())
 		})
 	})
@@ -537,7 +530,8 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 			By("creating a GKESpotPlacementPolicy that satisfies the guardrail")
 			Expect(applyObject(activePolicy(e2eMinDurationOnFallback))).To(Succeed())
 			Eventually(func(g Gomega) {
-				status, err := getConditionField("gkespotplacementpolicy", placementPolicyName, "", workloadsv1.ConditionTypeValidated, "status")
+				status, err := getConditionField(
+					"gkespotplacementpolicy", placementPolicyName, "", workloadsv1alpha1.ConditionTypeValidated, "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(status).To(Equal("True"))
 			}).Should(Succeed())
@@ -546,11 +540,13 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 			cs := fallbackStrategy()
 			cs.SpotRatio = "80%"
 			Expect(applyObject(newRuntimeWorkloadClass(app, cs))).To(Succeed())
-			expectWorkloadClassReady(app, runtimeNS, true)
+			expectWorkloadClassReady(app, runtimeNS)
+			expectWorkloadClassCondition(app, runtimeNS, workloadsv1alpha1.ConditionTypeMaintenanceAllowed, "True")
 			Eventually(func(g Gomega) {
-				reason, err := getConditionField("workloadclass", app, runtimeNS, workloadsv1.ConditionTypePlacementPluginAttached, "reason")
+				reason, err := getConditionField(
+					"workloadclass", app, runtimeNS, workloadsv1alpha1.ConditionTypePlacementPluginAttached, "reason")
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(reason).To(Equal(workloadsv1.ReasonProfileResolved))
+				g.Expect(reason).To(Equal(workloadsv1alpha1.ReasonProfileResolved))
 			}).Should(Succeed())
 
 			By("verifying the webhook gives a new Pod a Spot preference")
@@ -563,14 +559,16 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 			names := waitForFallbackPods(app, runtimeNode, 2)
 
 			By("verifying the controller reports InFallback=True")
-			expectWorkloadClassCondition(app, runtimeNS, workloadsv1.ConditionTypeInFallback, "True")
+			expectWorkloadClassCondition(app, runtimeNS, workloadsv1alpha1.ConditionTypeInFallback, "True")
 
-			By("verifying the fallback budget pins further Pods to strict Spot (a 3rd fallback Pod would exceed the budget of 2)")
+			By("verifying the fallback budget pins further Pods to strict Spot " +
+				"(a 3rd fallback Pod would exceed the budget of 2)")
 			Eventually(func(g Gomega) {
 				expectRequiredSpot(g, admitProbePod(g, runtimePod(app)))
 			}).Should(Succeed())
 
 			By("verifying nothing is evicted while Spot capacity is unavailable")
+			waitPastMinDurationOnFallback()
 			expectPodsUnchanged(app, names)
 
 			By("signalling Spot capacity and verifying Active reversion evicts the fallback Pods")
@@ -580,16 +578,17 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 			By("scaling the workload to zero and verifying InFallback is released")
 			setSpotCapacity(false)
 			applyDeployment(app, 0)
-			expectWorkloadClassCondition(app, runtimeNS, workloadsv1.ConditionTypeInFallback, "False")
+			expectWorkloadClassCondition(app, runtimeNS, workloadsv1alpha1.ConditionTypeInFallback, "False")
 
 			By("tightening the guardrail to Forbidden and verifying the stack backs off")
 			Eventually(func() error {
 				return applyManifest(runtimeGuardrail(`          enforcementMode: Forbidden`))
 			}).Should(Succeed())
-			expectWorkloadClassCondition(app, runtimeNS, workloadsv1.ConditionTypeValidated, "False")
+			expectWorkloadClassCondition(app, runtimeNS, workloadsv1alpha1.ConditionTypePlacementValidated, "False")
 			Eventually(func(g Gomega) {
 				// The plugin removes its InFallback condition from an invalid WorkloadClass.
-				status, err := getConditionField("workloadclass", app, runtimeNS, workloadsv1.ConditionTypeInFallback, "status")
+				status, err := getConditionField(
+					"workloadclass", app, runtimeNS, workloadsv1alpha1.ConditionTypeInFallback, "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(status).To(BeEmpty())
 			}).Should(Succeed())

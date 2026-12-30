@@ -55,16 +55,8 @@ const (
 	// GKESpotPlacementPolicyKind is the Kind name for GKESpotPlacementPolicy.
 	GKESpotPlacementPolicyKind = "GKESpotPlacementPolicy"
 
-	// PluginNameGKESpotPlacement is the plugin identifier used in WorkloadClassGuardrail.spec.pluginConstraints.
+	// PluginNameGKESpotPlacement is the plugin identifier used in WorkloadClassGuardrail.spec.constraints.placement.
 	PluginNameGKESpotPlacement = "gke-spot-placement"
-
-	// ConditionTypeSpotCapacityAvailable indicates whether GKE Spot capacity is currently available in the cluster.
-	ConditionTypeSpotCapacityAvailable = "SpotCapacityAvailable"
-
-	// ReasonSpotCapacityHealthy indicates that GKE Spot node groups are healthy and able to scale up.
-	ReasonSpotCapacityHealthy = "SpotCapacityHealthy"
-	// ReasonSpotStockout indicates that GKE Spot node groups are in stockout or scale-up backoff.
-	ReasonSpotStockout = "SpotStockout"
 )
 
 // FallbackReservationPolicy directs Spot-fallback Pods to prefer a specific named GKE reservation
@@ -134,7 +126,7 @@ type SpotReversionPolicy struct {
 
 // GKESpotPlacementPolicyStatus defines the observed state of GKESpotPlacementPolicy.
 type GKESpotPlacementPolicyStatus struct {
-	// Conditions represent the current state of the GKESpotPlacementPolicy resource (e.g., Validated, SpotCapacityAvailable).
+	// Conditions represent the current state of the GKESpotPlacementPolicy resource (e.g., Validated).
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -147,7 +139,6 @@ type GKESpotPlacementPolicyStatus struct {
 // +kubebuilder:printcolumn:name="ComputeClass",type="string",JSONPath=".spec.customComputeClass"
 // +kubebuilder:printcolumn:name="Reversion",type="string",JSONPath=".spec.reversion.action"
 // +kubebuilder:printcolumn:name="Validated",type="string",JSONPath=".status.conditions[?(@.type=='Validated')].status"
-// +kubebuilder:printcolumn:name="SpotAvailable",type="string",JSONPath=".status.conditions[?(@.type=='SpotCapacityAvailable')].status"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 
 // GKESpotPlacementPolicy defines GKE-specific Spot placement, machine family, and reversion settings.
@@ -186,7 +177,7 @@ func init() {
 // any CRD schema, so the API server does not apply defaults or validation to them. Instead,
 // the controllers decode them in Go: omitted fields are treated as "no restriction"
 // (e.g., an empty EnforcementMode behaves as Allowed, a nil AllowFallbackToOnDemand behaves as true),
-// and field values are validated by the WorkloadClassGuardrail controller.
+// and the GKE Spot plugin validates field values during admission and reconciliation.
 type GKESpotGuardrailParameters struct {
 	// EnforcementMode specifies whether Spot usage is Required, Allowed, or Forbidden.
 	// If omitted, it is treated as Allowed.

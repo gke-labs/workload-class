@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -30,7 +29,9 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
+
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/internal/utils"
 )
 
@@ -48,12 +49,10 @@ const (
 	// evictionRetryDelay is how long to wait before retrying evictions rejected by a PodDisruptionBudget while
 	// the disruption window is open.
 	evictionRetryDelay = 10 * time.Second
-
-	// tooNewRetryDelay is how long to wait before retrying when the disruption webhook denies an eviction
-	// because the Pod is younger than the WorkloadClass's minInitialRunDurationDays. That condition lasts
-	// hours or days, so retrying every few seconds would be wasteful.
-	tooNewRetryDelay = 30 * time.Minute
 )
+
+// effectiveSpot returns the number of Pods counted as Spot for SpotRatio purposes.
+func (p workloadPods) effectiveSpot() int { return p.spot + p.pendingSpot }
 
 // reconcileSpotReversion evicts fallback Pods (Spot-targeted Pods running on non-Spot nodes) when Spot
 // capacity is available, so their controllers recreate them and the Pod placement webhook targets Spot again.
@@ -61,32 +60,48 @@ const (
 //
 //   - Forced reversion: a guardrail sets reversion.maxFallbackDuration and the Pod has been on fallback for at
 //     least that long. This applies under any reversion action (Lazy included) and ignores SpotRatio and
-//     minDurationOnFallback: the guardrail bounds how long any Pod may run on fallback. (Validation rejects
-//     None together with maxFallbackDuration, so None WorkloadClasses never reach this path validated.)
+//     minDurationOnFallback: the guardrail bounds how long any Pod may run on fallback. It never applies under
+//     None: validation rejects None together with maxFallbackDuration, but a guardrail change can reach this
+//     reconciler before the policy controller detaches a None policy, and the Pod placement webhook would pin the
+//     replacements back to On-Demand anyway.
 //   - Active reversion: the policy's reversion action is Active, the workload's Spot share (Pods on Spot
 //     nodes plus Pending Spot-targeted Pods) is still below its SpotRatio (utils.SpotShareMet), and the Pod
 //     has been on fallback for at least minDurationOnFallback (or defaultMinDurationOnFallback when unset).
 //
 // Pods without a controller owner are never evicted, since nothing would recreate them. Fallback Pods are
-// visited oldest first. Evictions go through the Eviction API, so they respect PodDisruptionBudgets and the
-// disruption webhook. A rejection outside the disruption window stops evictions until the next window; inside
-// the window it is retried after evictionRetryDelay, or tooNewRetryDelay when the Pod is below
-// minInitialRunDurationDays.
+// visited oldest first. Evictions go through the Eviction API, so they respect PodDisruptionBudgets and any
+// admission webhooks. Rejected evictions retry after evictionRetryDelay.
 //
 // It returns how long to wait before reconciling again: the time until the next Pod crosses
 // minDurationOnFallback or maxFallbackDuration, or the retry delay (0 if no requeue is needed).
-func (r *GKESpotPlacementReconciler) reconcileSpotReversion(ctx context.Context, wc *workloadsv1.WorkloadClass, policy *workloadsv1.GKESpotPlacementPolicy, pods workloadPods, now time.Time) (time.Duration, error) {
+func (r *GKESpotPlacementReconciler) reconcileSpotReversion(ctx context.Context, wc *workloadsv1alpha1.WorkloadClass, policy *gkev1.GKESpotPlacementPolicy, pods workloadPods, now time.Time) (time.Duration, error) {
 	log := logf.FromContext(ctx)
 
-	if !tracksFallback(wc) || len(pods.fallback) == 0 {
+	// Match config/default/pod_webhook_namespace_selector_patch.yaml. Even an explicitly
+	// opted-in class cannot move a replacement Pod to Spot where admission is disabled.
+	switch wc.Namespace {
+	case "kube-system", "cert-manager", "workload-class-system", "gke-spot-system":
+		return 0, nil
+	}
+	if policy == nil || !tracksFallback(wc) || len(pods.fallback) == 0 {
+		return 0, nil
+	}
+	reversion := reversionActionFor(policy)
+	if reversion == gkev1.NoneReversionAction {
 		return 0, nil
 	}
 
-	maxDuration, err := r.guardrailMaxFallbackDuration(ctx)
-	if err != nil {
-		return 0, err
+	// This watch can race the policy controller on a guardrail edit. Recheck the same
+	// guardrails that provide the time limit before evicting under a now-invalid policy.
+	guardrails := &workloadsv1alpha1.WorkloadClassGuardrailList{}
+	if err := r.List(ctx, guardrails); err != nil {
+		return 0, fmt.Errorf("failed to list WorkloadClassGuardrails: %w", err)
 	}
-	active := reversionActionFor(policy) == workloadsv1.ActiveReversionAction
+	violations, maxDuration := validateSpotPolicyAgainstGuardrails(policy, guardrails.Items)
+	if len(violations) > 0 || len(validateCapacityStrategy(ctx, wc, guardrails.Items)) > 0 {
+		return 0, nil
+	}
+	active := reversion == gkev1.ActiveReversionAction
 	if !active && maxDuration == nil {
 		return 0, nil
 	}
@@ -98,8 +113,9 @@ func (r *GKESpotPlacementReconciler) reconcileSpotReversion(ctx context.Context,
 
 	spotCapacityAvailable, err := r.checkSpotCapacity(ctx)
 	if err != nil {
-		log.Error(err, "Failed to check Spot capacity")
-		return 0, nil
+		// checkSpotCapacity already tolerates a missing or unparsable autoscaler status, so this is a real client
+		// failure: return it so controller-runtime retries with backoff.
+		return 0, fmt.Errorf("failed to check Spot capacity: %w", err)
 	}
 	log.V(1).Info("Checked Spot capacity", "spotCapacityAvailable", spotCapacityAvailable)
 	if !spotCapacityAvailable {
@@ -107,11 +123,15 @@ func (r *GKESpotPlacementReconciler) reconcileSpotReversion(ctx context.Context,
 	}
 
 	minDuration := defaultMinDurationOnFallback
-	if policy != nil && policy.Spec.Reversion.MinDurationOnFallback != nil {
+	if policy.Spec.Reversion.MinDurationOnFallback != nil {
 		minDuration = policy.Spec.Reversion.MinDurationOnFallback.Duration
 	}
 
-	spotPods := pods.effectiveSpot()
+	// Fallback Pods that are already terminating (e.g. evicted by a previous reconcile) are about to be replaced by
+	// Spot-targeted Pods, so count them as in-flight Spot replacements. Otherwise, until the replacements are
+	// created, the workload's Spot share would look unchanged and every reconcile would evict another Pod.
+	spotPods := pods.effectiveSpot() + pods.terminatingFallback
+	activePods := pods.active + pods.terminatingFallback
 	var requeue time.Duration
 	for i := range pods.fallback {
 		pod := &pods.fallback[i]
@@ -129,7 +149,7 @@ func (r *GKESpotPlacementReconciler) reconcileSpotReversion(ctx context.Context,
 			// Lazy under the limit: come back when this Pod crosses maxFallbackDuration.
 			requeue = minPositiveDuration(requeue, *maxDuration-elapsed)
 			continue
-		case spotRatio <= 0 || utils.SpotShareMet(spotPods, pods.active, spotRatio):
+		case spotRatio <= 0 || utils.SpotShareMet(spotPods, activePods, spotRatio):
 			// Spot share satisfied; only forced evictions remain, which the first case handles.
 			if maxDuration != nil {
 				requeue = minPositiveDuration(requeue, *maxDuration-elapsed)
@@ -145,15 +165,11 @@ func (r *GKESpotPlacementReconciler) reconcileSpotReversion(ctx context.Context,
 			reason = "Active reversion"
 		}
 
-		evicted, delay, err := r.evictForReversion(ctx, wc, pod, now)
+		evicted, delay, err := r.evictForReversion(ctx, pod)
 		if err != nil {
 			return 0, err
 		}
 		if !evicted {
-			if delay < 0 {
-				// Blocked outside the disruption window: stop until the next window opens.
-				return minPositiveDuration(requeue, -delay), nil
-			}
 			requeue = minPositiveDuration(requeue, delay)
 			continue
 		}
@@ -164,12 +180,13 @@ func (r *GKESpotPlacementReconciler) reconcileSpotReversion(ctx context.Context,
 	return requeue, nil
 }
 
-// evictForReversion evicts the Pod through the Eviction API. It returns whether the Pod was evicted and a
-// requeue delay: positive to retry later, negative when evictions are blocked outside the disruption window
-// (the magnitude is the time until the next window), zero otherwise.
-func (r *GKESpotPlacementReconciler) evictForReversion(ctx context.Context, wc *workloadsv1.WorkloadClass, pod *corev1.Pod, now time.Time) (evicted bool, delay time.Duration, err error) {
-	log := logf.FromContext(ctx)
-	eviction := &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace}}
+// evictForReversion uses the Eviction API so PDBs and admission still apply. Pin the UID to
+// prevent evicting a replacement Pod that reused the same name since the cache read.
+func (r *GKESpotPlacementReconciler) evictForReversion(ctx context.Context, pod *corev1.Pod) (evicted bool, delay time.Duration, err error) {
+	eviction := &policyv1.Eviction{
+		ObjectMeta:    metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace},
+		DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}},
+	}
 	err = r.SubResource("eviction").Create(ctx, pod, eviction)
 	switch {
 	case err == nil:
@@ -177,107 +194,31 @@ func (r *GKESpotPlacementReconciler) evictForReversion(ctx context.Context, wc *
 	case apierrors.IsNotFound(err):
 		return false, 0, nil
 	case apierrors.IsTooManyRequests(err) || apierrors.IsForbidden(err):
-		// Rejected by a PodDisruptionBudget (429) or the disruption webhook (403).
-		if disruptionWindowEnforced(wc) {
-			if inWindow, nextWindow := utils.IsTimeInWindows(ctx, now, wc.Spec.DisruptionPolicy.AllowedDisruptionWindows); !inWindow {
-				log.Info("Spot reversion eviction blocked outside the disruption window; waiting for the next window",
-					"pod", pod.Name, "nextWindow", nextWindow)
-				return false, -nextWindow, nil
-			}
-		}
-		d := evictionRetryDelay
-		if isTooNewDenial(err) {
-			d = tooNewRetryDelay
-		}
-		log.Info("Spot reversion eviction rejected; will retry", "pod", pod.Name, "retryIn", d, "reason", err.Error())
-		return false, d, nil
+		// Rejected by a PodDisruptionBudget (429) or admission (403).
+		logf.FromContext(ctx).Info("Spot reversion eviction rejected; will retry", "pod", pod.Name, "retryIn", evictionRetryDelay, "reason", err.Error())
+		return false, evictionRetryDelay, nil
 	default:
 		return false, 0, fmt.Errorf("failed to evict Pod %s/%s for Spot reversion: %w", pod.Namespace, pod.Name, err)
 	}
-}
-
-// disruptionWindowEnforced reports whether the WorkloadClass's temporal disruption windows are currently
-// enforced on evictions. EmergencyOverride and MaintenanceReadiness=Overdue bypass temporal windows in both
-// the disruption webhook and the WorkloadClass-managed PDB.
-func disruptionWindowEnforced(wc *workloadsv1.WorkloadClass) bool {
-	return !wc.Spec.DisruptionPolicy.EmergencyOverride &&
-		wc.Status.MaintenanceReadiness != workloadsv1.ReadinessOverdue
-}
-
-// guardrailMaxFallbackDuration returns the strictest (smallest) reversion.maxFallbackDuration across all
-// gke-spot-placement guardrail constraints, or nil when none sets it. Guardrails with unparsable parameters
-// are skipped; the WorkloadClassGuardrail controller reports those.
-func (r *GKESpotPlacementReconciler) guardrailMaxFallbackDuration(ctx context.Context) (*time.Duration, error) {
-	guardrails := &workloadsv1.WorkloadClassGuardrailList{}
-	if err := r.List(ctx, guardrails); err != nil {
-		return nil, fmt.Errorf("failed to list WorkloadClassGuardrails: %w", err)
-	}
-
-	var strictest *time.Duration
-	for i := range guardrails.Items {
-		g := &guardrails.Items[i]
-		if g.Spec.PluginConstraints == nil {
-			continue
-		}
-		for _, c := range g.Spec.PluginConstraints.Placement {
-			if c.Name != workloadsv1.PluginNameGKESpotPlacement || c.Parameters == nil || len(c.Parameters.Raw) == 0 {
-				continue
-			}
-			params, err := utils.ParseGKESpotGuardrailParameters(c.Parameters.Raw)
-			if err != nil {
-				logf.FromContext(ctx).Error(err, "Skipping guardrail with invalid gke-spot-placement parameters", "guardrail", g.Name)
-				continue
-			}
-			if params.Reversion == nil || params.Reversion.MaxFallbackDuration == nil || params.Reversion.MaxFallbackDuration.Duration < 0 {
-				continue
-			}
-			d := params.Reversion.MaxFallbackDuration.Duration
-			if strictest == nil || d < *strictest {
-				strictest = &d
-			}
-		}
-	}
-	return strictest, nil
 }
 
 // findWorkloadClassesForGuardrail maps a WorkloadClassGuardrail event to reconcile requests for every
 // GKE-managed WorkloadClass that tracks Spot fallback, so changes to reversion.maxFallbackDuration take
 // effect without waiting for another event.
 func (r *GKESpotPlacementReconciler) findWorkloadClassesForGuardrail(ctx context.Context, obj client.Object) []reconcile.Request {
-	if _, ok := obj.(*workloadsv1.WorkloadClassGuardrail); !ok {
+	if _, ok := obj.(*workloadsv1alpha1.WorkloadClassGuardrail); !ok {
 		return nil
 	}
 	return r.enqueueSpotTargetingWorkloadClasses(ctx)
 }
 
-// isTooNewDenial reports whether an eviction error is the disruption webhook denying because the Pod is
-// younger than the WorkloadClass's minInitialRunDurationDays.
-func isTooNewDenial(err error) bool {
-	return apierrors.IsForbidden(err) && strings.Contains(err.Error(), "pod is too new")
-}
-
-// podFallbackStartTime approximates when the Pod started running on its (On-Demand) node: its start time,
-// else when it was scheduled, else its creation time.
-func podFallbackStartTime(pod *corev1.Pod) time.Time {
-	if pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero() {
-		return pod.Status.StartTime.Time
-	}
-	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue && !cond.LastTransitionTime.IsZero() {
-			return cond.LastTransitionTime.Time
+// minPositiveDuration returns the smallest positive duration, or 0 if there is none.
+func minPositiveDuration(durations ...time.Duration) time.Duration {
+	var minimum time.Duration
+	for _, d := range durations {
+		if d > 0 && (minimum == 0 || d < minimum) {
+			minimum = d
 		}
 	}
-	return pod.CreationTimestamp.Time
-}
-
-// minPositiveDuration returns the smaller of a and b, ignoring non-positive values.
-func minPositiveDuration(a, b time.Duration) time.Duration {
-	switch {
-	case a <= 0:
-		return b
-	case b <= 0:
-		return a
-	default:
-		return min(a, b)
-	}
+	return minimum
 }

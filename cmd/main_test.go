@@ -20,7 +20,24 @@ import (
 	"testing"
 
 	"k8s.io/client-go/rest"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
+
+	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
 )
+
+func TestPluginScheme(t *testing.T) {
+	for _, kind := range []string{"WorkloadClass", "WorkloadClassGuardrail"} {
+		if !scheme.Recognizes(workloadsv1alpha1.GroupVersion.WithKind(kind)) {
+			t.Errorf("Missing upstream %s registration", kind)
+		}
+		if scheme.Recognizes(workloadsv1.GroupVersion.WithKind(kind)) {
+			t.Errorf("Unexpected local %s registration", kind)
+		}
+	}
+	if !scheme.Recognizes(workloadsv1.GroupVersion.WithKind("GKESpotPlacementPolicy")) {
+		t.Error("Missing local GKESpotPlacementPolicy registration")
+	}
+}
 
 func TestApplyRestConfigRateLimits(t *testing.T) {
 	testCases := []struct {

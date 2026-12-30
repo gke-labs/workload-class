@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -22,7 +22,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 // RetryOnConflictWithReader runs fn inside retry.RetryOnConflict.
@@ -52,12 +52,12 @@ func UpdateWorkloadClassStatus(
 	ctx context.Context,
 	c client.Client,
 	reader client.Reader,
-	wc *workloadsv1.WorkloadClass,
-	mutate func(latest *workloadsv1.WorkloadClass) bool,
+	wc *workloadsv1alpha1.WorkloadClass,
+	mutate func(latest *workloadsv1alpha1.WorkloadClass) bool,
 ) error {
 	key := client.ObjectKeyFromObject(wc)
 	return RetryOnConflictWithReader(c, reader, func(rc client.Client) error {
-		latest := &workloadsv1.WorkloadClass{}
+		latest := &workloadsv1alpha1.WorkloadClass{}
 		if err := rc.Get(ctx, key, latest); err != nil {
 			return err
 		}

@@ -1,4 +1,8 @@
-# workload-class - AI Agent Guide
+# GKE Spot placement plugin - AI Agent Guide
+
+This repository owns `GKESpotPlacementPolicy` and GKE Spot placement only.
+`WorkloadClass` and `WorkloadClassGuardrail` are upstream types imported from
+`sigs.k8s.io/workload-class/api/v1alpha1`. See the README for prerequisites.
 
 ## Project Structure
 
@@ -144,7 +148,7 @@ kubebuilder create webhook \
 ## Testing & Development
 
 ```bash
-make test              # Run unit tests (uses envtest: real K8s API + etcd)
+make test              # Run unit tests
 make run               # Run locally (uses current kubeconfig context)
 ```
 
@@ -248,9 +252,7 @@ kubebuilder create api --group example --version v1alpha1 --kind MyApp \
 
 Generated code includes: status conditions (`metav1.Condition`), finalizers, owner references, events, idempotent reconciliation.
 
-## Distribution Options
-
-### Option 1: YAML Bundle (Kustomize)
+## Distribution: YAML Bundle (Kustomize)
 
 ```bash
 # Generate dist/install.yaml from Kustomize manifests
@@ -260,39 +262,12 @@ make build-installer IMG=<registry>/<project>:tag
 **Key points:**
 - The `dist/install.yaml` is generated from Kustomize manifests (CRDs, RBAC, Deployment)
 - Commit this file to your repository for easy distribution
-- Users only need `kubectl` to install (no additional tools required)
+- Install the upstream APIs, controller and cert-manager before applying the plugin bundle.
 
 **Example:** Users install with a single command:
 ```bash
 kubectl apply -f https://raw.githubusercontent.com/<org>/<repo>/<tag>/dist/install.yaml
 ```
-
-### Option 2: Helm Chart
-
-```bash
-kubebuilder edit --plugins=helm/v2-alpha                      # Generates dist/chart/ (default)
-kubebuilder edit --plugins=helm/v2-alpha --output-dir=charts  # Generates charts/chart/
-```
-
-**For development:**
-```bash
-make helm-deploy IMG=<registry>/<project>:<tag>          # Deploy manager via Helm
-make helm-deploy IMG=$IMG HELM_EXTRA_ARGS="--set ..."    # Deploy with custom values
-make helm-status                                         # Show release status
-make helm-uninstall                                      # Remove release
-make helm-history                                        # View release history
-make helm-rollback                                       # Rollback to previous version
-```
-
-**For end users/production:**
-```bash
-helm install my-release ./<output-dir>/chart/ --namespace <ns> --create-namespace
-```
-
-**Important:** If you add webhooks or modify manifests after initial chart generation:
-1. Backup any customizations in `<output-dir>/chart/values.yaml` and `<output-dir>/chart/manager/manager.yaml`
-2. Re-run: `kubebuilder edit --plugins=helm/v2-alpha --force` (use same `--output-dir` if customized)
-3. Manually restore your custom values from the backup
 
 ### Publish Container Image
 

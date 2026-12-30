@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -22,19 +22,14 @@ import (
 	"strings"
 )
 
-// ParsePercentage parses an integer percentage string between "0%" and "100%" (e.g. "80%").
+// ParsePercentage parses an integer percentage string between "0%" and "100%" (e.g. "80%"). It accepts exactly the
+// values matched by the CRD pattern (percentagePattern): signs and leading zeros (e.g. "+50%", "-0%", "05%") are
+// rejected.
 func ParsePercentage(s string) (int, error) {
-	if !strings.HasSuffix(s, "%") {
-		return 0, fmt.Errorf("must end with %%")
+	if !percentagePattern.MatchString(s) {
+		return 0, fmt.Errorf("must be an integer percentage between 0%% and 100%%")
 	}
-	v, err := strconv.Atoi(strings.TrimSuffix(s, "%"))
-	if err != nil {
-		return 0, err
-	}
-	if v < 0 || v > 100 {
-		return 0, fmt.Errorf("must be between 0%% and 100%%")
-	}
-	return v, nil
+	return strconv.Atoi(strings.TrimSuffix(s, "%"))
 }
 
 // SpotRatioPercent parses a CapacityStrategy.SpotRatio value, treating an empty string as the default of 100%.

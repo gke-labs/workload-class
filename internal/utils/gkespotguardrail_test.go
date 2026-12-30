@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
@@ -32,8 +32,8 @@ func TestParseGKESpotGuardrailParameters(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseGKESpotGuardrailParameters() returned unexpected error: %v", err)
 		}
-		if got.EnforcementMode != workloadsv1.RequiredEnforcementMode {
-			t.Errorf("EnforcementMode = %q, want %q", got.EnforcementMode, workloadsv1.RequiredEnforcementMode)
+		if got.EnforcementMode != gkev1.RequiredEnforcementMode {
+			t.Errorf("EnforcementMode = %q, want %q", got.EnforcementMode, gkev1.RequiredEnforcementMode)
 		}
 		if got.MinSpotRatio == nil || *got.MinSpotRatio != "80%" {
 			t.Errorf("MinSpotRatio = %v, want \"80%%\"", got.MinSpotRatio)
@@ -44,8 +44,8 @@ func TestParseGKESpotGuardrailParameters(t *testing.T) {
 		if got.Fallback == nil || got.Fallback.MaxFallbackRatio == nil || *got.Fallback.MaxFallbackRatio != intstr.FromString("20%") {
 			t.Errorf("Fallback.MaxFallbackRatio = %v, want \"20%%\"", got.Fallback)
 		}
-		if got.Reversion == nil || got.Reversion.RequiredReversionAction == nil || *got.Reversion.RequiredReversionAction != workloadsv1.ActiveReversionAction {
-			t.Errorf("Reversion.RequiredReversionAction = %v, want %q", got.Reversion, workloadsv1.ActiveReversionAction)
+		if got.Reversion == nil || got.Reversion.RequiredReversionAction == nil || *got.Reversion.RequiredReversionAction != gkev1.ActiveReversionAction {
+			t.Errorf("Reversion.RequiredReversionAction = %v, want %q", got.Reversion, gkev1.ActiveReversionAction)
 		}
 		if got.Reversion == nil || got.Reversion.MaxFallbackDuration == nil || got.Reversion.MaxFallbackDuration.Duration != 2*time.Hour {
 			t.Errorf("Reversion.MaxFallbackDuration = %v, want 2h", got.Reversion)
@@ -77,6 +77,12 @@ func TestParseGKESpotGuardrailParameters(t *testing.T) {
 		}
 	})
 
+	t.Run("surrounding_whitespace_is_allowed", func(t *testing.T) {
+		if _, err := ParseGKESpotGuardrailParameters([]byte(" \n{\"enforcementMode\":\"Allowed\"}\n ")); err != nil {
+			t.Fatalf("ParseGKESpotGuardrailParameters() returned unexpected error: %v", err)
+		}
+	})
+
 	errorCases := []struct {
 		name          string
 		raw           string
@@ -101,6 +107,31 @@ func TestParseGKESpotGuardrailParameters(t *testing.T) {
 			name:          "wrong_type",
 			raw:           `{"minSpotRatio":80}`,
 			wantSubstring: "cannot unmarshal number",
+		},
+		{
+			name:          "null",
+			raw:           `null`,
+			wantSubstring: "must be a JSON object",
+		},
+		{
+			name:          "non_object",
+			raw:           `["enforcementMode"]`,
+			wantSubstring: "must be a JSON object",
+		},
+		{
+			name:          "empty",
+			raw:           `  `,
+			wantSubstring: "must be a JSON object",
+		},
+		{
+			name:          "trailing_object",
+			raw:           `{} {"extra":1}`,
+			wantSubstring: "single JSON object",
+		},
+		{
+			name:          "trailing_garbage",
+			raw:           `{"enforcementMode":"Allowed"} x`,
+			wantSubstring: "single JSON object",
 		},
 	}
 	for _, tc := range errorCases {
