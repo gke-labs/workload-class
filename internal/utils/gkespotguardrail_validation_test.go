@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -22,30 +22,29 @@ import (
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
-func TestValidatePluginConstraints(t *testing.T) {
+func TestValidatePlacementConstraints(t *testing.T) {
 	testCases := []struct {
 		name               string
-		pc                 *workloadsv1.PluginConstraints
+		placement          []workloadsv1alpha1.PluginConstraint
 		wantViolationCount int
 		wantSubstring      string
 	}{
 		{
-			name:               "nil_plugin_constraints_passes",
-			pc:                 nil,
+			name:               "nil_placement_constraints_passes",
+			placement:          nil,
 			wantViolationCount: 0,
 		},
 		{
 			name: "valid_gke_spot_placement_parameters_passes",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"enforcementMode":"Required","minSpotRatio":"80%","fallback":{"allowFallbackToOnDemand":true,"maxFallbackRatio":5},"reversion":{"requiredReversionAction":"Lazy","maxFallbackDuration":"30m"}}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"enforcementMode":"Required","minSpotRatio":"80%","fallback":{"allowFallbackToOnDemand":true,"maxFallbackRatio":5},"reversion":{"requiredReversionAction":"Lazy","maxFallbackDuration":"30m"}}`),
 					},
 				},
 			},
@@ -53,39 +52,23 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "valid_non_gke_plugin_arbitrary_json_object_passes",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: "karpenter-spot-placement",
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"maxSpotPrice":"0.05","instanceFamilies":["m6i","c6i"]}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: "karpenter-spot-placement",
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"maxSpotPrice":"0.05","instanceFamilies":["m6i","c6i"]}`),
 					},
 				},
 			},
 			wantViolationCount: 0,
 		},
 		{
-			name: "empty_plugin_name_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: "   ",
-					},
-				},
-			},
-			wantViolationCount: 1,
-			wantSubstring:      "name must not be empty",
-		},
-		{
 			name: "unknown_field_in_gke_spot_parameters_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"unknownField":"value"}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"unknownField":"value"}`),
 					},
 				},
 			},
@@ -94,13 +77,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "invalid_enforcement_mode_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"enforcementMode":"Optional"}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"enforcementMode":"Optional"}`),
 					},
 				},
 			},
@@ -109,13 +90,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "invalid_min_spot_ratio_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"minSpotRatio":"80"}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"minSpotRatio":"80"}`),
 					},
 				},
 			},
@@ -124,13 +103,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "invalid_max_fallback_ratio_percentage_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"fallback":{"maxFallbackRatio":"120%"}}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"fallback":{"maxFallbackRatio":"120%"}}`),
 					},
 				},
 			},
@@ -139,13 +116,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "negative_max_fallback_ratio_int_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"fallback":{"maxFallbackRatio":-1}}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"fallback":{"maxFallbackRatio":-1}}`),
 					},
 				},
 			},
@@ -154,13 +129,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "invalid_required_reversion_action_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"reversion":{"requiredReversionAction":"Immediate"}}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"reversion":{"requiredReversionAction":"Immediate"}}`),
 					},
 				},
 			},
@@ -169,13 +142,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "negative_max_fallback_duration_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"reversion":{"maxFallbackDuration":"-10m"}}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"reversion":{"maxFallbackDuration":"-10m"}}`),
 					},
 				},
 			},
@@ -183,64 +154,40 @@ func TestValidatePluginConstraints(t *testing.T) {
 			wantSubstring:      `invalid reversion.maxFallbackDuration "-10m0s"`,
 		},
 		{
-			name: "plugin_name_with_surrounding_whitespace_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: " " + workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"enforcementMode":"Required"}`),
-						},
-					},
-				},
+			name: "nil_parameters_passes",
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{Name: gkev1.PluginNameGKESpotPlacement, Parameters: nil},
 			},
-			wantViolationCount: 1,
-			wantSubstring:      "must not have leading or trailing whitespace",
+			wantViolationCount: 0,
 		},
 		{
-			name: "nil_parameters_passes",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{Name: workloadsv1.PluginNameGKESpotPlacement, Parameters: nil},
+			name: "other_plugin_parameters_are_ignored",
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name:       "karpenter-spot-placement",
+					Parameters: &apiextensionsv1.JSON{Raw: []byte(`[1, 2, 3]`)},
 				},
 			},
 			wantViolationCount: 0,
 		},
 		{
-			name: "non_object_parameters_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name:       "karpenter-spot-placement",
-						Parameters: &apiextensionsv1.JSON{Raw: []byte(`[1, 2, 3]`)},
-					},
-				},
-			},
-			wantViolationCount: 1,
-			wantSubstring:      "parameters must be a valid JSON object",
-		},
-		{
 			name: "null_parameters_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name:       workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{Raw: []byte(`null`)},
-					},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name:       gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{Raw: []byte(`null`)},
 				},
 			},
 			wantViolationCount: 1,
-			wantSubstring:      "parameters must be a valid JSON object, got null",
+			wantSubstring:      "parameters must be a JSON object",
 		},
 		{
 			name: "required_reversion_none_with_max_fallback_duration_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"reversion":{"requiredReversionAction":"None","maxFallbackDuration":"2h"}}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"reversion":{"requiredReversionAction":"None","maxFallbackDuration":"2h"}}`),
 					},
 				},
 			},
@@ -249,13 +196,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "required_enforcement_with_zero_min_spot_ratio_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"enforcementMode":"Required","minSpotRatio":"0%"}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"enforcementMode":"Required","minSpotRatio":"0%"}`),
 					},
 				},
 			},
@@ -264,13 +209,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "forbidden_enforcement_with_positive_min_spot_ratio_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"enforcementMode":"Forbidden","minSpotRatio":"20%"}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"enforcementMode":"Forbidden","minSpotRatio":"20%"}`),
 					},
 				},
 			},
@@ -279,13 +222,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "forbidden_enforcement_with_zero_min_spot_ratio_passes",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"enforcementMode":"Forbidden","minSpotRatio":"0%"}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"enforcementMode":"Forbidden","minSpotRatio":"0%"}`),
 					},
 				},
 			},
@@ -293,13 +234,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "fallback_disallowed_with_positive_max_fallback_ratio_fails",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"fallback":{"allowFallbackToOnDemand":false,"maxFallbackRatio":"20%"}}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"fallback":{"allowFallbackToOnDemand":false,"maxFallbackRatio":"20%"}}`),
 					},
 				},
 			},
@@ -308,13 +247,11 @@ func TestValidatePluginConstraints(t *testing.T) {
 		},
 		{
 			name: "fallback_disallowed_with_zero_max_fallback_ratio_passes",
-			pc: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{
-					{
-						Name: workloadsv1.PluginNameGKESpotPlacement,
-						Parameters: &apiextensionsv1.JSON{
-							Raw: []byte(`{"fallback":{"allowFallbackToOnDemand":false,"maxFallbackRatio":0}}`),
-						},
+			placement: []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: gkev1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"fallback":{"allowFallbackToOnDemand":false,"maxFallbackRatio":0}}`),
 					},
 				},
 			},
@@ -324,7 +261,7 @@ func TestValidatePluginConstraints(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			violations := ValidatePluginConstraints(tc.pc)
+			violations := ValidatePlacementConstraints(tc.placement)
 			if len(violations) != tc.wantViolationCount {
 				t.Fatalf("got %d violations (%v), want %d", len(violations), violations, tc.wantViolationCount)
 			}

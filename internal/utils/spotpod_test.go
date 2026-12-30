@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -74,28 +74,27 @@ func TestIsPodTargetedForSpot(t *testing.T) {
 	}
 }
 
-func TestIsPodActive(t *testing.T) {
-	now := metav1.Now()
+func TestIsSpotToleration(t *testing.T) {
 	testCases := []struct {
 		name string
-		pod  corev1.Pod
+		t    corev1.Toleration
 		want bool
 	}{
-		{name: "running", pod: corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodRunning}}, want: true},
-		{name: "pending", pod: corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodPending}}, want: true},
-		{name: "terminating", pod: corev1.Pod{ObjectMeta: metav1.ObjectMeta{DeletionTimestamp: &now}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}, want: false},
-		{name: "succeeded", pod: corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodSucceeded}}, want: false},
-		{name: "failed", pod: corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodFailed}}, want: false},
+		{name: "equal_true_noschedule", t: spotToleration(), want: true},
+		{name: "empty_operator_true_noschedule", t: corev1.Toleration{Key: SpotLabelKey, Value: SpotLabelValue, Effect: corev1.TaintEffectNoSchedule}, want: true},
+		{name: "exists_noschedule", t: corev1.Toleration{Key: SpotLabelKey, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}, want: true},
+		{name: "exists_all_effects", t: corev1.Toleration{Key: SpotLabelKey, Operator: corev1.TolerationOpExists}, want: true},
+		{name: "equal_true_all_effects", t: corev1.Toleration{Key: SpotLabelKey, Operator: corev1.TolerationOpEqual, Value: SpotLabelValue}, want: true},
+		{name: "exists_noexecute", t: corev1.Toleration{Key: SpotLabelKey, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute}, want: false},
+		{name: "equal_wrong_value", t: corev1.Toleration{Key: SpotLabelKey, Operator: corev1.TolerationOpEqual, Value: "false", Effect: corev1.TaintEffectNoSchedule}, want: false},
+		{name: "other_key", t: corev1.Toleration{Key: "dedicated", Operator: corev1.TolerationOpExists}, want: false},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := IsPodActive(&tc.pod); got != tc.want {
-				t.Errorf("IsPodActive() = %v, want %v", got, tc.want)
+			if got := IsSpotToleration(tc.t); got != tc.want {
+				t.Errorf("IsSpotToleration(%+v) = %v, want %v", tc.t, got, tc.want)
 			}
 		})
-	}
-	if IsPodActive(nil) {
-		t.Errorf("expected nil Pod not to be active")
 	}
 }
 

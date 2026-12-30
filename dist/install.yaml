@@ -3,9 +3,9 @@ kind: Namespace
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
+    app.kubernetes.io/name: gke-spot
     control-plane: controller-manager
-  name: workload-class-system
+  name: gke-spot-system
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -33,9 +33,6 @@ spec:
       type: string
     - jsonPath: .status.conditions[?(@.type=='Validated')].status
       name: Validated
-      type: string
-    - jsonPath: .status.conditions[?(@.type=='SpotCapacityAvailable')].status
-      name: SpotAvailable
       type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
@@ -143,690 +140,7 @@ spec:
             properties:
               conditions:
                 description: Conditions represent the current state of the GKESpotPlacementPolicy
-                  resource (e.g., Validated, SpotCapacityAvailable).
-                items:
-                  description: Condition contains details for one aspect of the current
-                    state of this API Resource.
-                  properties:
-                    lastTransitionTime:
-                      description: |-
-                        lastTransitionTime is the last time the condition transitioned from one status to another.
-                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
-                      format: date-time
-                      type: string
-                    message:
-                      description: |-
-                        message is a human readable message indicating details about the transition.
-                        This may be an empty string.
-                      maxLength: 32768
-                      type: string
-                    observedGeneration:
-                      description: |-
-                        observedGeneration represents the .metadata.generation that the condition was set based upon.
-                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
-                        with respect to the current state of the instance.
-                      format: int64
-                      minimum: 0
-                      type: integer
-                    reason:
-                      description: |-
-                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
-                        Producers of specific condition types may define expected values and meanings for this field,
-                        and whether the values are considered a guaranteed API.
-                        The value should be a CamelCase string.
-                        This field may not be empty.
-                      maxLength: 1024
-                      minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
-                      type: string
-                    status:
-                      description: status of the condition, one of True, False, Unknown.
-                      enum:
-                      - "True"
-                      - "False"
-                      - Unknown
-                      type: string
-                    type:
-                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
-                      maxLength: 316
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                      type: string
-                  required:
-                  - lastTransitionTime
-                  - message
-                  - reason
-                  - status
-                  - type
-                  type: object
-                type: array
-                x-kubernetes-list-map-keys:
-                - type
-                x-kubernetes-list-type: map
-            type: object
-        required:
-        - spec
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
----
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata:
-  annotations:
-    controller-gen.kubebuilder.io/version: v0.20.1
-  name: workloadclasses.workloads.gke.io
-spec:
-  group: workloads.gke.io
-  names:
-    kind: WorkloadClass
-    listKind: WorkloadClassList
-    plural: workloadclasses
-    shortNames:
-    - wc
-    singular: workloadclass
-  scope: Namespaced
-  versions:
-  - additionalPrinterColumns:
-    - jsonPath: .status.maintenanceReadiness
-      name: Maintenance
-      type: string
-    - jsonPath: .spec.capacityStrategy.type
-      name: Capacity
-      type: string
-    - jsonPath: .spec.capacityStrategy.spotRatio
-      name: SpotRatio
-      type: string
-    - jsonPath: .spec.infrastructureProfileRef.name
-      name: Profile
-      type: string
-    - jsonPath: .status.conditions[?(@.type=='Validated')].status
-      name: Validated
-      type: string
-    - jsonPath: .metadata.creationTimestamp
-      name: Age
-      type: date
-    name: v1
-    schema:
-      openAPIV3Schema:
-        description: WorkloadClass is the Schema for the workloadclasses API
-        properties:
-          apiVersion:
-            description: |-
-              APIVersion defines the versioned schema of this representation of an object.
-              Servers should convert recognized schemas to the latest internal value, and
-              may reject unrecognized values.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
-            type: string
-          kind:
-            description: |-
-              Kind is a string value representing the REST resource this object represents.
-              Servers may infer this from the endpoint the client submits requests to.
-              Cannot be updated.
-              In CamelCase.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
-            type: string
-          metadata:
-            type: object
-          spec:
-            description: spec defines the desired state of WorkloadClass
-            properties:
-              capacityStrategy:
-                description: |-
-                  CapacityStrategy defines portable, cloud-agnostic compute capacity and fallback intent
-                  (e.g., targeting Spot vs. On-Demand capacity, target Spot percentage, and stockout fallback behavior).
-                properties:
-                  action:
-                    default: Fail
-                    description: |-
-                      FallbackAction determines whether Pods remain Pending ("Fail") or schedule onto On-Demand ("FallbackToOnDemand")
-                      when Spot capacity is unavailable. Default: "Fail".
-                    enum:
-                    - Fail
-                    - FallbackToOnDemand
-                    type: string
-                  spotRatio:
-                    default: 100%
-                    description: |-
-                      SpotRatio is the target percentage of Pods to place on Spot capacity (e.g., "80%"). Default: "100%".
-                      Must be an integer percentage between "0%" and "100%".
-                    pattern: ^(100|[1-9]?[0-9])%$
-                    type: string
-                  type:
-                    default: Spot
-                    description: 'Type specifies whether the workload targets Spot
-                      or OnDemand capacity. Default: "Spot".'
-                    enum:
-                    - Spot
-                    - OnDemand
-                    type: string
-                type: object
-              disruptionPolicy:
-                description: DisruptionPolicy specifies the policy governing pod disruptions.
-                properties:
-                  allowedDisruptionWindows:
-                    description: |-
-                      AllowedDisruptionWindows defines when disruptions are allowed.
-                      When unset or empty, disruptions are allowed at all times on all days of the week.
-                    items:
-                      description: DisruptionWindow defines a temporal window when
-                        disruptions are allowed.
-                      properties:
-                        daysOfWeek:
-                          description: |-
-                            DaysOfWeek specifies the days of the week (Monday-Sunday) on which the window starts.
-                            When unset or empty, the window applies to every day of the week.
-                          items:
-                            type: string
-                          type: array
-                        endTime:
-                          description: EndTime is the end time of the window in HH:MM
-                            format (e.g. 04:00) in the specified timeZone (or UTC
-                            if timeZone is omitted).
-                          pattern: ^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$
-                          type: string
-                        name:
-                          description: Name is the name of the DisruptionWindow.
-                          minLength: 1
-                          type: string
-                        startTime:
-                          description: StartTime is the start time of the window in
-                            HH:MM format (e.g. 22:00) in the specified timeZone (or
-                            UTC if timeZone is omitted).
-                          pattern: ^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$
-                          type: string
-                        timeZone:
-                          description: TimeZone is the IANA Time Zone Database name
-                            (e.g., "America/Los_Angeles", "America/Argentina/Buenos_Aires",
-                            "Etc/UTC", "UTC"). See https://www.iana.org/time-zones.
-                          maxLength: 63
-                          pattern: ^([A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}|UTC|GMT)$
-                          type: string
-                          x-kubernetes-validations:
-                          - message: must not be 'Local' or 'local'
-                            rule: self != 'Local' && self != 'local'
-                      required:
-                      - name
-                      type: object
-                    type: array
-                    x-kubernetes-list-map-keys:
-                    - name
-                    x-kubernetes-list-type: map
-                  allowedDisruptionsOutsideOfWindow:
-                    description: AllowedDisruptionsOutsideOfWindow specifies subjects
-                      that can disrupt even outside of windows. (e.g. VPA, ClusterAutoscaler)
-                    items:
-                      description: |-
-                        Subject defines the identity of a user, group, or service account.
-                        It is used to specify who or what is granted permissions or is the target
-                        of a policy. The structure aligns with standard Kubernetes RBAC subjects.
-                      properties:
-                        kind:
-                          description: Kind can be User, Group, or ServiceAccount
-                          enum:
-                          - User
-                          - Group
-                          - ServiceAccount
-                          type: string
-                        name:
-                          description: Name of the identity
-                          maxLength: 253
-                          minLength: 1
-                          type: string
-                        namespace:
-                          description: Namespace of the ServiceAccount (only for ServiceAccount
-                            kind)
-                          maxLength: 63
-                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                          type: string
-                      required:
-                      - kind
-                      - name
-                      type: object
-                    type: array
-                    x-kubernetes-list-map-keys:
-                    - kind
-                    - name
-                    x-kubernetes-list-type: map
-                  disruptionStuckThresholdSeconds:
-                    default: 120
-                    description: |-
-                      DisruptionStuckThresholdSeconds is the number of seconds an in-window eviction may remain
-                      blocked by the pacing budget before break-glass allows it to proceed. Defaults to 120 when unset.
-                      Set to 0 to disable break-glass (strict budget enforcement with no timeout override, e.g., for quorum systems).
-                      Does not apply to automated actors bypassing windows via allowedDisruptionsOutsideOfWindow.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  disruptionUnit:
-                    default: Pod
-                    description: |-
-                      DisruptionUnit controls whether disruption budgets are managed per Pod ("Pod", default) or per
-                      gang/group ("Group") for distributed workloads such as JobSet, LeaderWorkerSet, Ray, or Kueue jobs.
-                      Note: in Group mode, atomicity applies to the open/closed protection decision (maxUnavailable 0 vs "100%")
-                      evaluated for each gang as a unit; Kubernetes still admits individual Pod eviction calls once open.
-                    enum:
-                    - Pod
-                    - Group
-                    type: string
-                  emergencyOverride:
-                    description: EmergencyOverride allows bypassing all constraints
-                      immediately.
-                    type: boolean
-                  graceTerminationDurationSeconds:
-                    description: |-
-                      GraceTerminationDurationSeconds is the duration in seconds after a pod's deletionTimestamp is set during which
-                      the controller keeps the WorkloadClass MaintenanceReadiness as NotReady to allow in-flight pod terminations to drain
-                      before further disruptions occur. It does not override Pod.spec.terminationGracePeriodSeconds or set eviction DeleteOptions.gracePeriodSeconds.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  groupLabelKey:
-                    description: |-
-                      GroupLabelKey optionally specifies the Pod label key used to identify gang membership when
-                      disruptionUnit is "Group". When omitted, well-known gang labels are detected automatically
-                      (jobset.sigs.k8s.io/jobset-name, leaderworkerset.sigs.k8s.io/group-key or name+group-index,
-                      ray.io/cluster, kueue.x-k8s.io/pod-group-name, kueue.x-k8s.io/workload-name).
-                    maxLength: 253
-                    type: string
-                  manageSafeToEvictAnnotation:
-                    description: |-
-                      ManageSafeToEvictAnnotation enables automatic lifecycle management of the
-                      "cluster-autoscaler.kubernetes.io/safe-to-evict" annotation on governed Pods.
-                      When true and the WorkloadClass protects Pods (valid against at least one
-                      WorkloadClassGuardrail) and is Ready or Overdue, "safe-to-evict: false" is temporarily
-                      removed and "workloads.gke.io/safe-to-evict-suspended: <workloadclass-name>" is recorded
-                      so Cluster Autoscaler can drain nodes during the maintenance window. When the window closes,
-                      validation fails, this option is disabled, Pod ownership/selector matching changes, or the
-                      WorkloadClass is deleted, suspended Pods have "safe-to-evict: false" restored.
-                      Note: in a cluster with no WorkloadClassGuardrail objects, the WorkloadClass does not
-                      protect Pods and this option has no effect (annotations are never suspended).
-                    type: boolean
-                  maxNonDisruptionDurationDays:
-                    description: |-
-                      MaxNonDisruptionDurationDays is the maximum duration a workload can remain undisrupted.
-                      If exceeded, maintenance takes precedence over per-pod run-duration hints.
-                      When unset (0), no upper bound is placed on how long the workload can remain undisrupted.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  maxUnavailable:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: |-
-                      MaxUnavailable limits how many governed Pods may be concurrently unavailable during disruptions
-                      (an integer such as 1, or a percentage string such as "25%"). Mutually exclusive with MinAvailable.
-                      When neither MaxUnavailable nor MinAvailable is set, in-window pacing is disabled.
-                    x-kubernetes-int-or-string: true
-                  minAvailable:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: |-
-                      MinAvailable specifies the minimum number or percentage of governed Pods that must remain
-                      Ready during disruptions (e.g., 2 or "75%"). Mutually exclusive with MaxUnavailable.
-                    x-kubernetes-int-or-string: true
-                  minInitialRunDurationDays:
-                    description: MinInitialRunDurationDays is the minimum duration
-                      a pod must run before it can be disrupted.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  unhealthyPodEvictionPolicy:
-                    description: |-
-                      UnhealthyPodEvictionPolicy specifies how unhealthy (non-Ready) pods are evicted during an open
-                      disruption window or when MaintenanceReadiness is Overdue.
-                      Supported values are "AlwaysAllow" (default when open) and "IfHealthyBudget".
-                      When MaintenanceReadiness is NotReady (maxUnavailable: 0), Per-Pod PDBs always enforce
-                      "IfHealthyBudget" so unhealthy pods cannot bypass closed disruption windows.
-                      When the WorkloadClass is not protecting pods (its PDBs are opened due to guardrail violations,
-                      an invalid spec, no guardrails, or selector overlap without guardrails) or an authorized-subject
-                      lease is active, managed Per-Pod PDBs always force "AlwaysAllow" regardless of this setting.
-                    enum:
-                    - IfHealthyBudget
-                    - AlwaysAllow
-                    type: string
-                type: object
-                x-kubernetes-validations:
-                - message: maxUnavailable and minAvailable are mutually exclusive
-                  rule: '!(has(self.maxUnavailable) && has(self.minAvailable))'
-                - message: maxUnavailable must be a non-negative integer or a percentage
-                    string between 0% and 100%
-                  rule: '!has(self.maxUnavailable) || (type(self.maxUnavailable) ==
-                    int ? self.maxUnavailable >= 0 : self.maxUnavailable.matches(''^(100|[1-9]?[0-9])%$''))'
-                - message: minAvailable must be a non-negative integer or a percentage
-                    string between 0% and 100%
-                  rule: '!has(self.minAvailable) || (type(self.minAvailable) == int
-                    ? self.minAvailable >= 0 : self.minAvailable.matches(''^(100|[1-9]?[0-9])%$''))'
-              infrastructureProfileRef:
-                description: |-
-                  InfrastructureProfileRef references a cluster-scoped, provider-specific infrastructure profile CR
-                  (such as GKESpotPlacementPolicy) managed by Platform/SRE.
-                properties:
-                  group:
-                    description: Group is the API group of the infrastructure profile
-                      (e.g., "workloads.gke.io").
-                    maxLength: 253
-                    minLength: 1
-                    type: string
-                  kind:
-                    description: Kind is the resource kind of the infrastructure profile
-                      (e.g., "GKESpotPlacementPolicy").
-                    maxLength: 63
-                    minLength: 1
-                    type: string
-                  name:
-                    description: Name is the metadata.name of the cluster-scoped infrastructure
-                      profile resource.
-                    maxLength: 253
-                    minLength: 1
-                    type: string
-                required:
-                - kind
-                - name
-                type: object
-              podSelector:
-                description: |-
-                  PodSelector matches the pods in the same namespace that this class applies to.
-                  If a Namespace has the "workloads.gke.io/enforced-class" label (EnforcedClassLabel) set,
-                  the referenced WorkloadClass is enforced for all pods in that namespace and overrides PodSelector
-                  matching. Otherwise, PodSelector selects the target pods in the namespace; overlapping PodSelectors
-                  across WorkloadClasses in the same namespace are surfaced as a status Condition.
-                properties:
-                  matchExpressions:
-                    description: matchExpressions is a list of label selector requirements.
-                      The requirements are ANDed.
-                    items:
-                      description: |-
-                        A label selector requirement is a selector that contains values, a key, and an operator that
-                        relates the key and values.
-                      properties:
-                        key:
-                          description: key is the label key that the selector applies
-                            to.
-                          type: string
-                        operator:
-                          description: |-
-                            operator represents a key's relationship to a set of values.
-                            Valid operators are In, NotIn, Exists and DoesNotExist.
-                          type: string
-                        values:
-                          description: |-
-                            values is an array of string values. If the operator is In or NotIn,
-                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
-                            the values array must be empty. This array is replaced during a strategic
-                            merge patch.
-                          items:
-                            type: string
-                          type: array
-                          x-kubernetes-list-type: atomic
-                      required:
-                      - key
-                      - operator
-                      type: object
-                    type: array
-                    x-kubernetes-list-type: atomic
-                  matchLabels:
-                    additionalProperties:
-                      type: string
-                    description: |-
-                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
-                      map is equivalent to an element of matchExpressions, whose key field is "key", the
-                      operator is "In", and the values array contains only "value". The requirements are ANDed.
-                    type: object
-                type: object
-                x-kubernetes-map-type: atomic
-            type: object
-          status:
-            description: status defines the observed state of WorkloadClass
-            properties:
-              conditions:
-                description: Conditions represent the current state of the WorkloadClass
-                  resource.
-                items:
-                  description: Condition contains details for one aspect of the current
-                    state of this API Resource.
-                  properties:
-                    lastTransitionTime:
-                      description: |-
-                        lastTransitionTime is the last time the condition transitioned from one status to another.
-                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
-                      format: date-time
-                      type: string
-                    message:
-                      description: |-
-                        message is a human readable message indicating details about the transition.
-                        This may be an empty string.
-                      maxLength: 32768
-                      type: string
-                    observedGeneration:
-                      description: |-
-                        observedGeneration represents the .metadata.generation that the condition was set based upon.
-                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
-                        with respect to the current state of the instance.
-                      format: int64
-                      minimum: 0
-                      type: integer
-                    reason:
-                      description: |-
-                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
-                        Producers of specific condition types may define expected values and meanings for this field,
-                        and whether the values are considered a guaranteed API.
-                        The value should be a CamelCase string.
-                        This field may not be empty.
-                      maxLength: 1024
-                      minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
-                      type: string
-                    status:
-                      description: status of the condition, one of True, False, Unknown.
-                      enum:
-                      - "True"
-                      - "False"
-                      - Unknown
-                      type: string
-                    type:
-                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
-                      maxLength: 316
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                      type: string
-                  required:
-                  - lastTransitionTime
-                  - message
-                  - reason
-                  - status
-                  - type
-                  type: object
-                type: array
-                x-kubernetes-list-map-keys:
-                - type
-                x-kubernetes-list-type: map
-              lastDisruptionTime:
-                description: LastDisruptionTime is the last time a disruption was
-                  observed for pods in this class.
-                format: date-time
-                type: string
-              maintenanceReadiness:
-                description: MaintenanceReadiness indicates if the workload is currently
-                  ready for maintenance.
-                enum:
-                - Ready
-                - NotReady
-                - Overdue
-                type: string
-            type: object
-        required:
-        - spec
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
----
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata:
-  annotations:
-    controller-gen.kubebuilder.io/version: v0.20.1
-  name: workloadclassguardrails.workloads.gke.io
-spec:
-  group: workloads.gke.io
-  names:
-    kind: WorkloadClassGuardrail
-    listKind: WorkloadClassGuardrailList
-    plural: workloadclassguardrails
-    singular: workloadclassguardrail
-  scope: Cluster
-  versions:
-  - name: v1
-    schema:
-      openAPIV3Schema:
-        description: WorkloadClassGuardrail is the Schema for the workloadclassguardrails
-          API
-        properties:
-          apiVersion:
-            description: |-
-              APIVersion defines the versioned schema of this representation of an object.
-              Servers should convert recognized schemas to the latest internal value, and
-              may reject unrecognized values.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
-            type: string
-          kind:
-            description: |-
-              Kind is a string value representing the REST resource this object represents.
-              Servers may infer this from the endpoint the client submits requests to.
-              Cannot be updated.
-              In CamelCase.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
-            type: string
-          metadata:
-            type: object
-          spec:
-            description: spec defines the desired state of WorkloadClassGuardrail
-            properties:
-              constraints:
-                description: Constraints defines the core cloud-agnostic guardrails
-                  for WorkloadClasses.
-                properties:
-                  disruption:
-                    description: Disruption defines the constraints within which WorkloadClasses
-                      can set disruption policies.
-                    properties:
-                      daysOfWeek:
-                        description: DaysOfWeek specifies days on which disruption
-                          can happen (Monday-Sunday).
-                        items:
-                          type: string
-                        type: array
-                      emergencyOverride:
-                        description: |-
-                          EmergencyOverride enables a cluster-wide emergency override that bypasses disruption
-                          constraints and opens Per-Pod PDBs for all WorkloadClasses immediately.
-                          Note: because the admission webhooks run with failurePolicy: Fail, this flag can only be
-                          toggled while the controller-manager is healthy; if it is unavailable, delete the
-                          ValidatingWebhookConfiguration and any closed managed PodDisruptionBudgets directly.
-                        type: boolean
-                      enforcedDisruptionTimeoutSeconds:
-                        description: |-
-                          EnforcedDisruptionTimeoutSeconds is deprecated and currently a no-op.
-                          It is kept for v1 CRD compatibility with existing manifests and will be removed in a future API version.
-
-                          Deprecated: This field is unused and has no effect.
-                        format: int32
-                        maximum: 3600
-                        type: integer
-                      maxAllowedWindows:
-                        description: |-
-                          MaxAllowedWindows sets the limit of how many windows workload owners can set.
-                          This avoid complications where windows are too short or cases where there could be too many disruptions to workloads.
-                        format: int32
-                        minimum: 1
-                        type: integer
-                      maxNonDisruptionDurationDays:
-                        description: MaxNonDisruptionDurationDays is the limit for
-                          how long workload owners can go without having an open maintenance
-                          window.
-                        format: int32
-                        minimum: 1
-                        type: integer
-                      userPDBPolicy:
-                        description: |-
-                          UserPDBPolicy defines optional controls over user-authored PodDisruptionBudgets to detect or block
-                          misconfigurations such as zero-disruption budgets and overlapping selectors.
-                        properties:
-                          blockOverlapping:
-                            default: true
-                            description: |-
-                              BlockOverlapping flags user PDBs that co-select at least one active Pod alongside another user PDB in the same namespace.
-                              Defaults to true when mode is Warn or Enforce.
-                            type: boolean
-                          blockZeroDisruption:
-                            default: true
-                            description: |-
-                              BlockZeroDisruption flags user PDBs that statically allow zero evictions (maxUnavailable: 0 / 0% or minAvailable: 100%).
-                              Defaults to true when mode is Warn or Enforce.
-                            type: boolean
-                          mode:
-                            default: Allow
-                            description: 'Mode controls enforcement: Allow (default),
-                              Warn (emit admission warnings), or Enforce (reject).'
-                            enum:
-                            - Allow
-                            - Warn
-                            - Enforce
-                            type: string
-                        type: object
-                    required:
-                    - maxNonDisruptionDurationDays
-                    type: object
-                required:
-                - disruption
-                type: object
-              pluginConstraints:
-                description: PluginConstraints defines guardrail constraints grouped
-                  by plugin optimization intent.
-                properties:
-                  placement:
-                    description: Placement holds the list of plugin constraints for
-                      workload placement.
-                    items:
-                      description: PluginConstraint defines constraints for a specific
-                        plugin controller.
-                      properties:
-                        allowedConfigTemplate:
-                          description: AllowedConfigTemplate optionally specifies
-                            a policy template name (e.g., "K8sAllowedSpotRatio").
-                          type: string
-                        name:
-                          description: Name identifies the target plugin controller
-                            (e.g., "gke-spot-placement").
-                          maxLength: 63
-                          minLength: 1
-                          type: string
-                        parameters:
-                          description: Parameters holds plugin-specific guardrail
-                            parameters as an arbitrary JSON/YAML object.
-                          type: object
-                          x-kubernetes-preserve-unknown-fields: true
-                      required:
-                      - name
-                      type: object
-                    type: array
-                    x-kubernetes-list-map-keys:
-                    - name
-                    x-kubernetes-list-type: map
-                type: object
-            required:
-            - constraints
-            type: object
-          status:
-            description: status defines the observed state of WorkloadClassGuardrail
-            properties:
-              conditions:
-                description: Conditions represent the latest observed state of the
-                  WorkloadClassGuardrail resource.
+                  resource (e.g., Validated).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -899,43 +213,28 @@ kind: ServiceAccount
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-controller-manager
-  namespace: workload-class-system
+    app.kubernetes.io/name: gke-spot
+  name: gke-spot-controller-manager
+  namespace: gke-spot-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-leader-election-role
-  namespace: workload-class-system
+    app.kubernetes.io/name: gke-spot
+  name: gke-spot-leader-election-role
+  namespace: gke-spot-system
 rules:
-- apiGroups:
-  - ""
-  resources:
-  - configmaps
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
 - apiGroups:
   - coordination.k8s.io
   resources:
   - leases
   verbs:
   - get
-  - list
-  - watch
   - create
   - update
   - patch
-  - delete
 - apiGroups:
   - ""
   resources:
@@ -947,14 +246,14 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workload-class-manager-role
+  name: gke-spot-manager-role
 rules:
 - apiGroups:
   - ""
+  resourceNames:
+  - cluster-autoscaler-status
   resources:
   - configmaps
-  - namespaces
-  - nodes
   verbs:
   - get
   - list
@@ -962,12 +261,12 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - namespaces
+  - nodes
   - pods
   verbs:
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - ""
@@ -984,54 +283,39 @@ rules:
   - create
   - patch
 - apiGroups:
-  - policy
-  resources:
-  - poddisruptionbudgets
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - workloads.gke.io
   resources:
   - gkespotplacementpolicies
-  - workloadclasses
-  - workloadclassguardrails
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - gkespotplacementpolicies/finalizers
-  - workloadclasses/finalizers
-  - workloadclassguardrails/finalizers
-  verbs:
-  - update
 - apiGroups:
   - workloads.gke.io
   resources:
   - gkespotplacementpolicies/status
-  - workloadclasses/status
-  - workloadclassguardrails/status
+  verbs:
+  - update
+- apiGroups:
+  - workloads.x-k8s.io
+  resources:
+  - workloadclasses
+  - workloadclassguardrails
   verbs:
   - get
-  - patch
+  - list
+  - watch
+- apiGroups:
+  - workloads.x-k8s.io
+  resources:
+  - workloadclasses/status
+  verbs:
   - update
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workload-class-metrics-auth-role
+  name: gke-spot-metrics-auth-role
 rules:
 - apiGroups:
   - authentication.k8s.io
@@ -1049,152 +333,10 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workload-class-metrics-reader
+  name: gke-spot-metrics-reader
 rules:
 - nonResourceURLs:
   - /metrics
-  verbs:
-  - get
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-workloadclass-admin-role
-rules:
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclasses
-  verbs:
-  - '*'
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclasses/status
-  verbs:
-  - get
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-workloadclass-editor-role
-rules:
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclasses
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclasses/status
-  verbs:
-  - get
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-workloadclass-viewer-role
-rules:
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclasses
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclasses/status
-  verbs:
-  - get
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-workloadclassguardrail-admin-role
-rules:
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclassguardrails
-  verbs:
-  - '*'
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclassguardrails/status
-  verbs:
-  - get
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-workloadclassguardrail-editor-role
-rules:
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclassguardrails
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclassguardrails/status
-  verbs:
-  - get
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-workloadclassguardrail-viewer-role
-rules:
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclassguardrails
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - workloadclassguardrails/status
   verbs:
   - get
 ---
@@ -1203,56 +345,56 @@ kind: RoleBinding
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-leader-election-rolebinding
-  namespace: workload-class-system
+    app.kubernetes.io/name: gke-spot
+  name: gke-spot-leader-election-rolebinding
+  namespace: gke-spot-system
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: workload-class-leader-election-role
+  name: gke-spot-leader-election-role
 subjects:
 - kind: ServiceAccount
-  name: workload-class-controller-manager
-  namespace: workload-class-system
+  name: gke-spot-controller-manager
+  namespace: gke-spot-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-manager-rolebinding
+    app.kubernetes.io/name: gke-spot
+  name: gke-spot-manager-rolebinding
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: workload-class-manager-role
+  name: gke-spot-manager-role
 subjects:
 - kind: ServiceAccount
-  name: workload-class-controller-manager
-  namespace: workload-class-system
+  name: gke-spot-controller-manager
+  namespace: gke-spot-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: workload-class-metrics-auth-rolebinding
+  name: gke-spot-metrics-auth-rolebinding
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: workload-class-metrics-auth-role
+  name: gke-spot-metrics-auth-role
 subjects:
 - kind: ServiceAccount
-  name: workload-class-controller-manager
-  namespace: workload-class-system
+  name: gke-spot-controller-manager
+  namespace: gke-spot-system
 ---
 apiVersion: v1
 kind: Service
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
+    app.kubernetes.io/name: gke-spot
     control-plane: controller-manager
-  name: workload-class-controller-manager-metrics-service
-  namespace: workload-class-system
+  name: gke-spot-controller-manager-metrics-service
+  namespace: gke-spot-system
 spec:
   ports:
   - name: https
@@ -1260,7 +402,7 @@ spec:
     protocol: TCP
     targetPort: 8443
   selector:
-    app.kubernetes.io/name: workload-class
+    app.kubernetes.io/name: gke-spot
     control-plane: controller-manager
 ---
 apiVersion: v1
@@ -1268,15 +410,16 @@ kind: Service
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-webhook-service
-  namespace: workload-class-system
+    app.kubernetes.io/name: gke-spot
+  name: gke-spot-webhook-service
+  namespace: gke-spot-system
 spec:
   ports:
   - port: 443
     protocol: TCP
     targetPort: 9443
   selector:
+    app.kubernetes.io/name: gke-spot
     control-plane: controller-manager
 ---
 apiVersion: apps/v1
@@ -1284,15 +427,15 @@ kind: Deployment
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
+    app.kubernetes.io/name: gke-spot
     control-plane: controller-manager
-  name: workload-class-controller-manager
-  namespace: workload-class-system
+  name: gke-spot-controller-manager
+  namespace: gke-spot-system
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: workload-class
+      app.kubernetes.io/name: gke-spot
       control-plane: controller-manager
   template:
     metadata:
@@ -1300,7 +443,7 @@ spec:
         kubectl.kubernetes.io/default-container: manager
         traffic.sidecar.istio.io/excludeInboundPorts: "9443"
       labels:
-        app.kubernetes.io/name: workload-class
+        app.kubernetes.io/name: gke-spot
         control-plane: controller-manager
     spec:
       containers:
@@ -1310,12 +453,7 @@ spec:
         - --health-probe-bind-address=:8081
         command:
         - /manager
-        env:
-        - name: POD_NAMESPACE
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.namespace
-        image: ghcr.io/gke-labs/workload-class:latest
+        image: ghcr.io/gke-labs/workload-class:gke-spot-latest
         livenessProbe:
           httpGet:
             path: /healthz
@@ -1354,7 +492,7 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
-      serviceAccountName: workload-class-controller-manager
+      serviceAccountName: gke-spot-controller-manager
       terminationGracePeriodSeconds: 10
       volumes:
       - name: cert
@@ -1367,16 +505,16 @@ kind: Certificate
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-serving-cert
-  namespace: workload-class-system
+    app.kubernetes.io/name: gke-spot
+  name: gke-spot-serving-cert
+  namespace: gke-spot-system
 spec:
   dnsNames:
-  - workload-class-webhook-service.workload-class-system.svc
-  - workload-class-webhook-service.workload-class-system.svc.cluster.local
+  - gke-spot-webhook-service.gke-spot-system.svc
+  - gke-spot-webhook-service.gke-spot-system.svc.cluster.local
   issuerRef:
     kind: Issuer
-    name: workload-class-selfsigned-issuer
+    name: gke-spot-selfsigned-issuer
   secretName: webhook-server-cert
 ---
 apiVersion: cert-manager.io/v1
@@ -1384,9 +522,9 @@ kind: Issuer
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: workload-class
-  name: workload-class-selfsigned-issuer
-  namespace: workload-class-system
+    app.kubernetes.io/name: gke-spot
+  name: gke-spot-selfsigned-issuer
+  namespace: gke-spot-system
 spec:
   selfSigned: {}
 ---
@@ -1394,18 +532,18 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
   annotations:
-    cert-manager.io/inject-ca-from: workload-class-system/workload-class-serving-cert
-  name: workload-class-mutating-webhook-configuration
+    cert-manager.io/inject-ca-from: gke-spot-system/gke-spot-serving-cert
+  name: gke-spot-mutating-webhook-configuration
 webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
     service:
-      name: workload-class-webhook-service
-      namespace: workload-class-system
+      name: gke-spot-webhook-service
+      namespace: gke-spot-system
       path: /mutate-pod-placement
-  failurePolicy: Fail
-  name: mpod-v1.kb.io
+  failurePolicy: Ignore
+  name: mpod-placement.workloads.gke.io
   namespaceSelector:
     matchExpressions:
     - key: kubernetes.io/metadata.name
@@ -1414,6 +552,7 @@ webhooks:
       - kube-system
       - cert-manager
       - workload-class-system
+      - gke-spot-system
   rules:
   - apiGroups:
     - ""
@@ -1423,84 +562,33 @@ webhooks:
     - CREATE
     resources:
     - pods
-  sideEffects: None
+  sideEffects: NoneOnDryRun
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
   annotations:
-    cert-manager.io/inject-ca-from: workload-class-system/workload-class-serving-cert
-  name: workload-class-validating-webhook-configuration
+    cert-manager.io/inject-ca-from: gke-spot-system/gke-spot-serving-cert
+  name: gke-spot-validating-webhook-configuration
 webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
     service:
-      name: workload-class-webhook-service
-      namespace: workload-class-system
-      path: /validate-policy-v1-poddisruptionbudget
-  failurePolicy: Ignore
-  name: vpoddisruptionbudget-v1.kb.io
-  namespaceSelector:
-    matchExpressions:
-    - key: kubernetes.io/metadata.name
-      operator: NotIn
-      values:
-      - kube-system
-      - cert-manager
-      - workload-class-system
-  rules:
-  - apiGroups:
-    - policy
-    apiVersions:
-    - v1
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - poddisruptionbudgets
-  sideEffects: None
-- admissionReviewVersions:
-  - v1
-  clientConfig:
-    service:
-      name: workload-class-webhook-service
-      namespace: workload-class-system
-      path: /validate-disruption
+      name: gke-spot-webhook-service
+      namespace: gke-spot-system
+      path: /validate-workloads-x-k8s-io-v1alpha1-workloadclassguardrail
   failurePolicy: Fail
-  name: vpoddisruption.gke.io
-  namespaceSelector:
-    matchExpressions:
-    - key: kubernetes.io/metadata.name
-      operator: NotIn
-      values:
-      - kube-system
-      - cert-manager
-      - workload-class-system
+  matchConditions:
+  - expression: has(object.spec.constraints.placement) && object.spec.constraints.placement.exists(p,
+      p.name == 'gke-spot-placement')
+    name: gke-spot-placement
+  name: vspot-guardrail.workloads.gke.io
   rules:
   - apiGroups:
-    - ""
+    - workloads.x-k8s.io
     apiVersions:
-    - v1
-    operations:
-    - CREATE
-    resources:
-    - pods/eviction
-  sideEffects: None
-- admissionReviewVersions:
-  - v1
-  clientConfig:
-    service:
-      name: workload-class-webhook-service
-      namespace: workload-class-system
-      path: /validate-workloads-gke-io-v1-workloadclassguardrail
-  failurePolicy: Fail
-  name: vworkloadclassguardrail-v1.kb.io
-  rules:
-  - apiGroups:
-    - workloads.gke.io
-    apiVersions:
-    - v1
+    - v1alpha1
     operations:
     - CREATE
     - UPDATE

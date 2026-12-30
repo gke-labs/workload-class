@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,14 +19,17 @@ package v1
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/internal/utils"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 // fallbackBudgetExhausted reports whether admitting the incoming Pod with FallbackToOnDemand would exceed a
@@ -38,9 +41,13 @@ import (
 // pin small workloads to strict Spot for no reason (e.g. a 1-Pod workload under a 25% budget).
 //
 // Every WorkloadClassGuardrail that sets maxFallbackRatio for gke-spot-placement applies; the Pod is admitted
-// with fallback only if it fits within all of them. Guardrails with unparsable parameters are skipped; the
-// WorkloadClassGuardrail controller reports those.
-func (d *PodPlacementDefaulter) fallbackBudgetExhausted(ctx context.Context, pod *corev1.Pod, wc *workloadsv1.WorkloadClass, getCounts func() (existingPodCounts, error)) bool {
+// with fallback only if it fits within all of them. The validating webhook rejects malformed GKE parameters; skip any
+// malformed constraints that predate the plugin.
+//
+// Enforcement is best-effort: fallback Pods are only counted once they are bound to an On-Demand node, while
+// Pending FallbackToOnDemand Pods count as Spot. During a burst of admissions while the workload is in fallback,
+// Pods admitted before earlier ones bind can overshoot the budget until the next admissions observe them.
+func (d *PodPlacementDefaulter) fallbackBudgetExhausted(ctx context.Context, pod *corev1.Pod, wc *workloadsv1alpha1.WorkloadClass, getCounts func() (existingPodCounts, error)) bool {
 	log := podlog.WithValues("pod", podName(pod), "namespace", pod.Namespace, "workloadClass", wc.Name)
 	ctx = logf.IntoContext(ctx, log)
 
@@ -59,7 +66,7 @@ func (d *PodPlacementDefaulter) fallbackBudgetExhausted(ctx context.Context, pod
 		return false
 	}
 	fallbackPods, totalPods := counts.fallback, counts.total
-	inFallback := fallbackPods > 0 || meta.IsStatusConditionTrue(wc.Status.Conditions, workloadsv1.ConditionTypeInFallback)
+	inFallback := fallbackPods > 0 || currentAndTrue(wc.Status.Conditions, workloadsv1alpha1.ConditionTypeInFallback, wc.Generation)
 	if !inFallback {
 		return false
 	}
@@ -74,10 +81,12 @@ func (d *PodPlacementDefaulter) fallbackBudgetExhausted(ctx context.Context, pod
 		if !within {
 			log.Info("On-Demand fallback budget exhausted; placing Pod on strict Spot",
 				"guardrail", b.guardrail, "maxFallbackRatio", b.ratio.String(), "fallbackPods", fallbackPods, "totalPods", totalPods)
-			if d.Recorder != nil {
+			req, _ := admission.RequestFromContext(ctx)
+			if d.Recorder != nil && (req.DryRun == nil || !*req.DryRun) {
+				// The guardrail is cluster-scoped, so its name is only logged, not surfaced on the namespaced WorkloadClass.
 				d.Recorder.Eventf(wc, nil, corev1.EventTypeWarning, "FallbackBudgetExhausted", "PodPlacement",
-					"Pod %s placed on strict Spot: %d of %d Pods already on On-Demand fallback, guardrail %s allows %s",
-					podName(pod), fallbackPods, totalPods, b.guardrail, b.ratio.String())
+					"Pod %s placed on strict Spot: %d of %d Pods already on On-Demand fallback, guardrail maxFallbackRatio allows %s",
+					podName(pod), fallbackPods, totalPods, b.ratio.String())
 			}
 			return true
 		}
@@ -92,21 +101,22 @@ type fallbackBudget struct {
 }
 
 // fallbackBudgets returns the maxFallbackRatio of every gke-spot-placement constraint across all
-// WorkloadClassGuardrails.
+// WorkloadClassGuardrails, sorted by guardrail name so that the first exceeded budget (and the limit reported for
+// it) does not depend on the order of the informer cache.
 func (d *PodPlacementDefaulter) fallbackBudgets(ctx context.Context) ([]fallbackBudget, error) {
-	guardrails := &workloadsv1.WorkloadClassGuardrailList{}
+	guardrails := &workloadsv1alpha1.WorkloadClassGuardrailList{}
 	if err := d.Client.List(ctx, guardrails); err != nil {
 		return nil, fmt.Errorf("failed to list WorkloadClassGuardrails: %w", err)
 	}
+	slices.SortFunc(guardrails.Items, func(a, b workloadsv1alpha1.WorkloadClassGuardrail) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 
 	var budgets []fallbackBudget
 	for i := range guardrails.Items {
 		g := &guardrails.Items[i]
-		if g.Spec.PluginConstraints == nil {
-			continue
-		}
-		for _, c := range g.Spec.PluginConstraints.Placement {
-			if c.Name != workloadsv1.PluginNameGKESpotPlacement || c.Parameters == nil || len(c.Parameters.Raw) == 0 {
+		for _, c := range g.Spec.Constraints.Placement {
+			if c.Name != gkev1.PluginNameGKESpotPlacement || c.Parameters == nil || len(c.Parameters.Raw) == 0 {
 				continue
 			}
 			params, err := utils.ParseGKESpotGuardrailParameters(c.Parameters.Raw)

@@ -40,13 +40,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
-
-	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 
 	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/internal/controller"
-	"github.com/gke-labs/workload-class/internal/utils"
-	internalwebhook "github.com/gke-labs/workload-class/internal/webhook"
 	webhookv1 "github.com/gke-labs/workload-class/internal/webhook/v1"
 	// +kubebuilder:scaffold:imports
 )
@@ -92,6 +89,7 @@ var (
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 
+	utilruntime.Must(workloadsv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(workloadsv1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
@@ -199,11 +197,6 @@ func main() {
 	// If the certificate is not specified, controller-runtime will automatically
 	// generate self-signed certificates for the metrics server. While convenient for development and testing,
 	// this setup is not recommended for production.
-	//
-	// TODO(user): If you enable certManager, uncomment the following lines:
-	// - [METRICS-WITH-CERTS] at config/default/kustomization.yaml to generate and use certificates
-	// managed by cert-manager for the metrics server.
-	// - [PROMETHEUS-WITH-CERTS] at config/prometheus/kustomization.yaml for TLS certification.
 	if len(metricsCertPath) > 0 {
 		setupLog.Info("Initializing metrics certificate watcher using provided certificates",
 			"metrics-cert-path", metricsCertPath, "metrics-cert-name", metricsCertName, "metrics-cert-key", metricsCertKey)
@@ -226,7 +219,7 @@ func main() {
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "63ace8e3.gke.io",
+		LeaderElectionID:       "gke-spot-leader.workloads.gke.io",
 		// Only the cluster autoscaler status ConfigMap is read (for Spot capacity detection), so scope the
 		// ConfigMap informer to it rather than caching every ConfigMap in the cluster.
 		Cache: cache.Options{
@@ -254,48 +247,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// The disruption webhook queues Per-Pod PDB lease requests for subjects allowed to disrupt outside of a
-	// disruption window, and the WorkloadClass controller applies them. Both run in this process, so they share
-	// an in-memory tracker. This requires the webhook and the controller to run in the same replica: with
-	// multiple replicas, requests received by a non-leader replica would never be applied.
-	leaseTracker := utils.NewPendingLeaseTracker(utils.DefaultPendingLeaseBufferSize)
-
-	if err := (&controller.WorkloadClassReconciler{
-		Client:       mgr.GetClient(),
-		APIReader:    mgr.GetAPIReader(),
-		Scheme:       mgr.GetScheme(),
-		Recorder:     mgr.GetEventRecorder("workloadclass-controller"),
-		LeaseTracker: leaseTracker,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "WorkloadClass")
-		os.Exit(1)
-	}
-	if err := (&controller.WorkloadClassGuardrailReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "WorkloadClassGuardrail")
-		os.Exit(1)
-	}
-
-	setupLog.Info("Registering disruption webhook")
-	mgr.GetWebhookServer().Register("/validate-disruption", &admission.Webhook{
-		Handler: &internalwebhook.DisruptionWebhook{
-			Client:         mgr.GetClient(),
-			Recorder:       mgr.GetEventRecorder("disruption-webhoook"),
-			LeaseTracker:   leaseTracker,
-			BlockedTracker: utils.NewBlockedPodTracker(),
-		},
-	})
-
-	// nolint:goconst
-	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
-		if err := webhookv1.SetupWorkloadClassGuardrailWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "WorkloadClassGuardrail")
-			os.Exit(1)
-		}
-	}
 	if err := (&controller.GKESpotPlacementPolicyReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
@@ -305,21 +256,22 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.GKESpotPlacementReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorder("gkespotplacement-controller"),
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "gkespotplacement")
 		os.Exit(1)
 	}
-	// nolint:goconst
+	readyCheck := healthz.Ping
 	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+		readyCheck = mgr.GetWebhookServer().StartedChecker()
 		if err := webhookv1.SetupPodWebhookWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
 			os.Exit(1)
 		}
-		if err := webhookv1.SetupPodDisruptionBudgetWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "PodDisruptionBudget")
+		if err := webhookv1.SetupWorkloadClassGuardrailWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "WorkloadClassGuardrail")
 			os.Exit(1)
 		}
 	}
@@ -329,7 +281,7 @@ func main() {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := mgr.AddReadyzCheck("readyz", readyCheck); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}

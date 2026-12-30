@@ -12,7 +12,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -32,12 +31,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and Push Workload Class (GHCR)
+      - name: Build and Push GKE Spot plugin (GHCR)
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
           push: true
           tags: |
-            ghcr.io/${{ env.IMAGE_REPOSITORY }}:latest
-            ghcr.io/${{ env.IMAGE_REPOSITORY }}:${{ github.sha }}
+            ghcr.io/${{ env.IMAGE_REPOSITORY }}:gke-spot-latest
+            ghcr.io/${{ env.IMAGE_REPOSITORY }}:gke-spot-${{ github.sha }}

@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -26,39 +27,20 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
+
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/internal/utils"
 )
-
-const testPolicyName = "spot-policy"
 
 var (
 	spotNodeObj     = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "spot-node-1", Labels: map[string]string{utils.SpotLabelKey: utils.SpotLabelValue}}}
 	onDemandNodeObj = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "ondemand-node-1"}}
 )
-
-// newWorkloadPod returns a running Pod selected by makeWC, owned by a ReplicaSet, scheduled on nodeName
-// (unscheduled if empty) and started at startTime.
-func newWorkloadPod(name, nodeName string, startTime time.Time) *corev1.Pod {
-	t := metav1.NewTime(startTime)
-	isController := true
-	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              name,
-			Namespace:         "default",
-			Labels:            map[string]string{"app": "test"},
-			CreationTimestamp: t,
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "test-rs", UID: "rs-uid", Controller: &isController,
-			}},
-		},
-		Spec:   corev1.PodSpec{NodeName: nodeName},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, StartTime: &t},
-	}
-}
 
 // spotTargetedPod returns a Pod carrying the Spot toleration (as mutated by the webhook for Spot), scheduled on nodeName.
 func spotTargetedPod(name, nodeName string) *corev1.Pod {
@@ -69,57 +51,27 @@ func spotTargetedPod(name, nodeName string) *corev1.Pod {
 	return pod
 }
 
-// onDemandPod returns a Pod without Spot targeting (placed on On-Demand on purpose), scheduled on nodeName.
-func onDemandPod(name, nodeName string) *corev1.Pod {
-	return newWorkloadPod(name, nodeName, time.Now().Add(-time.Hour))
-}
-
-// fallbackCS returns a Spot CapacityStrategy with the given ratio that allows falling back to On-Demand.
-func fallbackCS(ratio string) *workloadsv1.CapacityStrategy {
-	return &workloadsv1.CapacityStrategy{SpotRatio: ratio, FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}
-}
-
-// newManagedWC returns a validated WorkloadClass with the given CapacityStrategy that references testPolicyName
-// and has the policy attached.
-func newManagedWC(cs *workloadsv1.CapacityStrategy) *workloadsv1.WorkloadClass {
-	wc := makeWC("spot-wc", metav1.NewTime(time.Now().Add(-2*time.Hour)))
-	wc.Spec.CapacityStrategy = cs
-	wc.Spec.InfrastructureProfileRef = gkePolicyRef()
-	wc.Status.Conditions = []metav1.Condition{
-		{Type: workloadsv1.ConditionTypeValidated, Status: metav1.ConditionTrue, Reason: workloadsv1.ReasonValidationPassed},
-		{Type: workloadsv1.ConditionTypePlacementPluginAttached, Status: metav1.ConditionTrue, Reason: workloadsv1.ReasonProfileResolved},
-	}
-	return wc
-}
-
-func newPolicy(reversion workloadsv1.SpotReversionPolicy) *workloadsv1.GKESpotPlacementPolicy {
-	return &workloadsv1.GKESpotPlacementPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: testPolicyName},
-		Spec:       workloadsv1.GKESpotPlacementPolicySpec{Reversion: reversion},
-	}
-}
-
 func inFallbackTrue() metav1.Condition {
-	return metav1.Condition{Type: workloadsv1.ConditionTypeInFallback, Status: metav1.ConditionTrue, Reason: workloadsv1.ReasonFallbackActive}
+	return metav1.Condition{Type: workloadsv1alpha1.ConditionTypeInFallback, Status: metav1.ConditionTrue, Reason: workloadsv1alpha1.ReasonFallbackActive}
 }
 
-func setPluginPending(wc *workloadsv1.WorkloadClass) {
+func setPluginPending(wc *workloadsv1alpha1.WorkloadClass) {
 	meta.SetStatusCondition(&wc.Status.Conditions, metav1.Condition{
-		Type: workloadsv1.ConditionTypePlacementPluginAttached, Status: metav1.ConditionFalse, Reason: workloadsv1.ReasonPluginPending,
+		Type: workloadsv1alpha1.ConditionTypePlacementPluginAttached, Status: metav1.ConditionFalse, Reason: workloadsv1alpha1.ReasonPluginPending,
 	})
 	meta.SetStatusCondition(&wc.Status.Conditions, metav1.Condition{
-		Type: workloadsv1.ConditionTypeValidated, Status: metav1.ConditionFalse, Reason: workloadsv1.ReasonValidationFailed,
+		Type: workloadsv1alpha1.ConditionTypePlacementValidated, Status: metav1.ConditionFalse, Reason: workloadsv1alpha1.ReasonValidationFailed,
 	})
 }
 
 // inFallbackStatus returns the persisted InFallback status for the WorkloadClass, or "" if absent.
-func inFallbackStatus(t *testing.T, c client.Client, wc *workloadsv1.WorkloadClass) metav1.ConditionStatus {
+func inFallbackStatus(t *testing.T, c client.Client, wc *workloadsv1alpha1.WorkloadClass) metav1.ConditionStatus {
 	t.Helper()
-	latest := &workloadsv1.WorkloadClass{}
+	latest := &workloadsv1alpha1.WorkloadClass{}
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(wc), latest); err != nil {
 		t.Fatalf("failed to get WorkloadClass: %v", err)
 	}
-	cond := meta.FindStatusCondition(latest.Status.Conditions, workloadsv1.ConditionTypeInFallback)
+	cond := meta.FindStatusCondition(latest.Status.Conditions, workloadsv1alpha1.ConditionTypeInFallback)
 	if cond == nil {
 		return ""
 	}
@@ -128,16 +80,20 @@ func inFallbackStatus(t *testing.T, c client.Client, wc *workloadsv1.WorkloadCla
 
 func TestReconcile_InFallback(t *testing.T) {
 	scheme := newGKESpotScheme()
-	none := workloadsv1.SpotReversionPolicy{Action: workloadsv1.NoneReversionAction}
-	lazy := workloadsv1.SpotReversionPolicy{Action: workloadsv1.LazyReversionAction}
+	none := gkev1.SpotReversionPolicy{Action: gkev1.NoneReversionAction}
+	lazy := gkev1.SpotReversionPolicy{Action: gkev1.LazyReversionAction}
 
 	testCases := []struct {
 		name string
-		cs   *workloadsv1.CapacityStrategy
+		cs   *workloadsv1alpha1.CapacityStrategy
 		// reversion is the policy's reversion; nil means no policy object exists.
-		reversion *workloadsv1.SpotReversionPolicy
-		mutateWC  func(wc *workloadsv1.WorkloadClass)
-		pods      []client.Object
+		reversion *gkev1.SpotReversionPolicy
+		// reservation is the policy's FallbackReservation (only used when reversion is set).
+		reservation *gkev1.FallbackReservationPolicy
+		// mutatePolicy mutates the policy (only used when reversion is set).
+		mutatePolicy func(p *gkev1.GKESpotPlacementPolicy)
+		mutateWC     func(wc *workloadsv1alpha1.WorkloadClass)
+		pods         []client.Object
 		// want is the expected persisted InFallback status; "" means absent.
 		want metav1.ConditionStatus
 	}{
@@ -152,6 +108,39 @@ func TestReconcile_InFallback(t *testing.T) {
 			cs:   fallbackCS("100%"), reversion: &lazy,
 			pods: []client.Object{spotTargetedPod("spot-1", "spot-node-1")},
 			want: metav1.ConditionFalse,
+		},
+		{
+			// E.g. a preempted Spot node that was deleted before its Pods finished terminating.
+			name: "Spot-targeted Pod on a node missing from the cache is not fallback",
+			cs:   fallbackCS("100%"), reversion: &none,
+			pods: []client.Object{spotTargetedPod("preempted-1", "deleted-spot-node")},
+			want: metav1.ConditionFalse,
+		},
+		{
+			name: "Spot-targeted Pod on a matching FallbackReservation node is not fallback",
+			cs:   fallbackCS("100%"), reversion: &lazy,
+			reservation: &gkev1.FallbackReservationPolicy{Name: "ml-a3-res"},
+			pods: []client.Object{
+				&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "res-node-1", Labels: map[string]string{
+					utils.ReservationAffinityLabelKey: utils.ReservationAffinitySpecificValue,
+					utils.ReservationNameLabelKey:     "ml-a3-res",
+				}}},
+				spotTargetedPod("reserved-1", "res-node-1"),
+			},
+			want: metav1.ConditionFalse,
+		},
+		{
+			name: "Spot-targeted Pod on a non-matching reservation node is fallback",
+			cs:   fallbackCS("100%"), reversion: &lazy,
+			reservation: &gkev1.FallbackReservationPolicy{Name: "ml-a3-res"},
+			pods: []client.Object{
+				&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "res-node-1", Labels: map[string]string{
+					utils.ReservationAffinityLabelKey: utils.ReservationAffinitySpecificValue,
+					utils.ReservationNameLabelKey:     "other-res",
+				}}},
+				spotTargetedPod("reserved-1", "res-node-1"),
+			},
+			want: metav1.ConditionTrue,
 		},
 		{
 			name: "Pods placed on On-Demand to meet SpotRatio are not fallback",
@@ -171,7 +160,7 @@ func TestReconcile_InFallback(t *testing.T) {
 		{
 			name: "None latches InFallback=True while the workload has active Pods",
 			cs:   fallbackCS("100%"), reversion: &none,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
 			pods: []client.Object{onDemandPod("pinned-od-1", "ondemand-node-1")},
@@ -179,8 +168,8 @@ func TestReconcile_InFallback(t *testing.T) {
 		},
 		{
 			name: "unset reversion action defaults to None and latches",
-			cs:   fallbackCS("100%"), reversion: &workloadsv1.SpotReversionPolicy{},
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			cs:   fallbackCS("100%"), reversion: &gkev1.SpotReversionPolicy{},
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
 			pods: []client.Object{onDemandPod("pinned-od-1", "ondemand-node-1")},
@@ -189,7 +178,7 @@ func TestReconcile_InFallback(t *testing.T) {
 		{
 			name: "None releases the latch when the workload scales to zero",
 			cs:   fallbackCS("100%"), reversion: &none,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
 			want: metav1.ConditionFalse,
@@ -197,46 +186,98 @@ func TestReconcile_InFallback(t *testing.T) {
 		{
 			name: "Lazy clears InFallback once no fallback Pods remain",
 			cs:   fallbackCS("100%"), reversion: &lazy,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
 			pods: []client.Object{spotTargetedPod("spot-1", "spot-node-1")},
 			want: metav1.ConditionFalse,
 		},
 		{
-			name: "without a profile ref reversion is Lazy, so InFallback is not latched",
+			name: "without a profile ref another provider’s fallback is untouched",
 			cs:   fallbackCS("100%"),
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				wc.Spec.InfrastructureProfileRef = nil
 				wc.Status.Conditions = []metav1.Condition{
-					{Type: workloadsv1.ConditionTypeValidated, Status: metav1.ConditionTrue, Reason: workloadsv1.ReasonNoGuardrails},
+					{Type: workloadsv1alpha1.ConditionTypePlacementValidated, Status: metav1.ConditionTrue, Reason: workloadsv1alpha1.ReasonNoGuardrails},
 					inFallbackTrue(),
 				}
 			},
 			pods: []client.Object{onDemandPod("od-1", "ondemand-node-1")},
-			want: metav1.ConditionFalse,
+			want: metav1.ConditionTrue,
 		},
 		{
-			name: "missing policy is treated as Lazy",
+			// The policy was deleted before the policy controller detached the WorkloadClass. It must not be treated
+			// as unreferenced (Lazy, without a FallbackReservation).
+			name: "missing referenced policy removes the condition, releasing a None latch",
 			cs:   fallbackCS("100%"),
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
 			pods: []client.Object{onDemandPod("od-1", "ondemand-node-1")},
-			want: metav1.ConditionFalse,
+			want: "",
+		},
+		{
+			name: "referenced policy being deleted removes the condition",
+			cs:   fallbackCS("100%"), reversion: &none,
+			mutatePolicy: func(p *gkev1.GKESpotPlacementPolicy) {
+				now := metav1.Now()
+				p.DeletionTimestamp = &now
+				p.Finalizers = []string{"test/finalizer"}
+			},
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
+				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
+			},
+			pods: []client.Object{onDemandPod("pinned-od-1", "ondemand-node-1")},
+			want: "",
+		},
+		{
+			name: "referenced policy failing validation removes the condition",
+			cs:   fallbackCS("100%"), reversion: &none,
+			mutatePolicy: func(p *gkev1.GKESpotPlacementPolicy) {
+				p.Status.Conditions[0].Status = metav1.ConditionFalse
+				p.Status.Conditions[0].Reason = workloadsv1alpha1.ReasonValidationFailed
+			},
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
+				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
+			},
+			pods: []client.Object{onDemandPod("pinned-od-1", "ondemand-node-1")},
+			want: "",
+		},
+		{
+			// A policy edit (e.g. to Lazy) that has not been validated yet must not release a None latch.
+			name: "referenced policy edited but not validated yet keeps a None latch",
+			cs:   fallbackCS("100%"), reversion: &lazy,
+			mutatePolicy: func(p *gkev1.GKESpotPlacementPolicy) {
+				p.Generation = 2
+				p.Status.Conditions[0].ObservedGeneration = 1
+			},
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
+				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
+			},
+			pods: []client.Object{spotTargetedPod("spot-1", "spot-node-1")},
+			want: metav1.ConditionTrue,
+		},
+		{
+			name: "referenced policy without a Validated condition yet does not set the condition",
+			cs:   fallbackCS("100%"), reversion: &lazy,
+			mutatePolicy: func(p *gkev1.GKESpotPlacementPolicy) {
+				p.Status.Conditions = nil
+			},
+			pods: []client.Object{spotTargetedPod("fallback-1", "ondemand-node-1")},
+			want: "",
 		},
 		{
 			name: "FallbackAction Fail removes the condition",
-			cs:   &workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFail}, reversion: &none,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			cs:   &workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFail}, reversion: &none,
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
 			want: "",
 		},
 		{
 			name: "Type OnDemand removes the condition",
-			cs:   &workloadsv1.CapacityStrategy{Type: workloadsv1.SpotPlacementTypeOnDemand, FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}, reversion: &none,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			cs:   &workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeOnDemand, Action: workloadsv1alpha1.FallbackActionFallbackToOnDemand}, reversion: &none,
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
 			want: "",
@@ -244,26 +285,26 @@ func TestReconcile_InFallback(t *testing.T) {
 		{
 			name: "SpotRatio 0% removes the condition",
 			cs:   fallbackCS("0%"), reversion: &none,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
 			want: "",
 		},
 		{
-			name: "leaving the plugin's scope removes the condition",
+			name: "foreign profile fallback is untouched",
 			cs:   fallbackCS("100%"), reversion: &none,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
-				wc.Spec.InfrastructureProfileRef = &workloadsv1.InfrastructureProfileReference{Kind: "KarpenterSpotPolicy", Name: "k"}
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
+				wc.Spec.InfrastructureProfileRef = &workloadsv1alpha1.InfrastructureProfileReference{Kind: "KarpenterSpotPolicy", Name: "k"}
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
-			want: "",
+			want: metav1.ConditionTrue,
 		},
 		{
 			name: "guardrail violation (not validated) removes the condition, releasing a None latch",
 			cs:   fallbackCS("100%"), reversion: &none,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				meta.SetStatusCondition(&wc.Status.Conditions, metav1.Condition{
-					Type: workloadsv1.ConditionTypeValidated, Status: metav1.ConditionFalse, Reason: workloadsv1.ReasonValidationFailed,
+					Type: workloadsv1alpha1.ConditionTypePlacementValidated, Status: metav1.ConditionFalse, Reason: workloadsv1alpha1.ReasonValidationFailed,
 				})
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
@@ -273,9 +314,9 @@ func TestReconcile_InFallback(t *testing.T) {
 		{
 			name: "policy not attached (resolution failed) removes the condition",
 			cs:   fallbackCS("100%"), reversion: &none,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				meta.SetStatusCondition(&wc.Status.Conditions, metav1.Condition{
-					Type: workloadsv1.ConditionTypePlacementPluginAttached, Status: metav1.ConditionFalse, Reason: workloadsv1.ReasonPluginResolutionFailed,
+					Type: workloadsv1alpha1.ConditionTypePlacementPluginAttached, Status: metav1.ConditionFalse, Reason: workloadsv1alpha1.ReasonPluginResolutionFailed,
 				})
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
@@ -284,8 +325,19 @@ func TestReconcile_InFallback(t *testing.T) {
 		{
 			name: "plugin pending after a generation bump keeps a None latch",
 			cs:   fallbackCS("100%"), reversion: &none,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
 				setPluginPending(wc)
+				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
+			},
+			pods: []client.Object{onDemandPod("pinned-od-1", "ondemand-node-1")},
+			want: metav1.ConditionTrue,
+		},
+		{
+			name: "stale placement conditions after a spec edit keep a None latch",
+			cs:   fallbackCS("100%"), reversion: &none,
+			mutateWC: func(wc *workloadsv1alpha1.WorkloadClass) {
+				// The spec was edited (generation 2), but the controllers last observed generation 0.
+				wc.Generation = 2
 				wc.Status.Conditions = append(wc.Status.Conditions, inFallbackTrue())
 			},
 			pods: []client.Object{onDemandPod("pinned-od-1", "ondemand-node-1")},
@@ -299,17 +351,15 @@ func TestReconcile_InFallback(t *testing.T) {
 			want:     "",
 		},
 		{
-			name: "overlapping selector ignores Pods owned by a more specific WorkloadClass",
+			name: "Pods governed by an older overlapping WorkloadClass are not counted",
 			cs:   fallbackCS("100%"), reversion: &lazy,
-			mutateWC: func(wc *workloadsv1.WorkloadClass) {
-				// Catch-all selector; specific-wc has a more specific selector {"app": "test"}.
-				wc.Spec.PodSelector = nil
-			},
 			pods: []client.Object{
-				func() *workloadsv1.WorkloadClass {
-					specific := newManagedWC(fallbackCS("100%"))
-					specific.Name = "specific-wc"
-					return specific
+				func() *workloadsv1alpha1.WorkloadClass {
+					// Same {"app": "test"} selector as spot-wc, but created earlier, so it governs the Pods.
+					older := newManagedWC(fallbackCS("100%"))
+					older.Name = "older-wc"
+					older.CreationTimestamp = metav1.NewTime(older.CreationTimestamp.Add(-time.Hour))
+					return older
 				}(),
 				spotTargetedPod("fallback-1", "ondemand-node-1"),
 			},
@@ -320,7 +370,7 @@ func TestReconcile_InFallback(t *testing.T) {
 			cs:   fallbackCS("100%"), reversion: &lazy,
 			pods: []client.Object{
 				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-					Name: "default", Labels: map[string]string{"workloads.gke.io/enforced-class": "spot-wc"},
+					Name: "default", Labels: map[string]string{"workloads.x-k8s.io/enforced-class": "spot-wc"},
 				}},
 				func() *corev1.Pod {
 					// Not matched by spot-wc's {"app": "test"} selector, but it belongs to the namespace's enforced WorkloadClass.
@@ -341,7 +391,12 @@ func TestReconcile_InFallback(t *testing.T) {
 			}
 			objects := append([]client.Object{spotNodeObj.DeepCopy(), onDemandNodeObj.DeepCopy(), wc}, tc.pods...)
 			if tc.reversion != nil {
-				objects = append(objects, newPolicy(*tc.reversion))
+				policy := newPolicy(*tc.reversion)
+				policy.Spec.FallbackReservation = tc.reservation
+				if tc.mutatePolicy != nil {
+					tc.mutatePolicy(policy)
+				}
+				objects = append(objects, policy)
 			}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(wc).Build()
 			r := &GKESpotPlacementReconciler{Client: c, Scheme: scheme}
@@ -356,10 +411,48 @@ func TestReconcile_InFallback(t *testing.T) {
 	}
 }
 
+func TestReconcile_LatchedInFallbackKeepsObservedGenerationCurrent(t *testing.T) {
+	scheme := newGKESpotScheme()
+	wc := newManagedWC(fallbackCS("100%"))
+	wc.Generation = 2
+	for i := range wc.Status.Conditions {
+		wc.Status.Conditions[i].ObservedGeneration = 2
+	}
+	latchedAt := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	latched := inFallbackTrue()
+	latched.ObservedGeneration = 1
+	latched.LastTransitionTime = latchedAt
+	wc.Status.Conditions = append(wc.Status.Conditions, latched)
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(spotNodeObj.DeepCopy(), onDemandNodeObj.DeepCopy(), wc, onDemandPod("pinned-od-1", "ondemand-node-1"),
+			newPolicy(gkev1.SpotReversionPolicy{Action: gkev1.NoneReversionAction})).
+		WithStatusSubresource(wc).Build()
+	r := &GKESpotPlacementReconciler{Client: c, Scheme: scheme}
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wc)}); err != nil {
+		t.Fatalf("Reconcile() unexpected error: %v", err)
+	}
+
+	latest := &workloadsv1alpha1.WorkloadClass{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(wc), latest); err != nil {
+		t.Fatalf("failed to get WorkloadClass: %v", err)
+	}
+	cond := meta.FindStatusCondition(latest.Status.Conditions, workloadsv1alpha1.ConditionTypeInFallback)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != workloadsv1alpha1.ReasonFallbackActive {
+		t.Fatalf("InFallback = %+v, want the latched True condition", cond)
+	}
+	if cond.ObservedGeneration != 2 {
+		t.Errorf("InFallback ObservedGeneration = %d, want 2", cond.ObservedGeneration)
+	}
+	if !cond.LastTransitionTime.Equal(&latchedAt) {
+		t.Errorf("InFallback LastTransitionTime = %v, want %v (preserved)", cond.LastTransitionTime, latchedAt)
+	}
+}
+
 func TestSetFallbackCondition_OnlyTouchesInFallback(t *testing.T) {
 	scheme := newGKESpotScheme()
 	wc := newManagedWC(fallbackCS("100%"))
-	wc.Status.MaintenanceReadiness = workloadsv1.ReadinessNotReady
+	wc.Status.MaintenanceReadiness = workloadsv1alpha1.ReadinessNotReady
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(wc).WithStatusSubresource(wc).Build()
 	r := &GKESpotPlacementReconciler{Client: c, Scheme: scheme}
 
@@ -368,128 +461,190 @@ func TestSetFallbackCondition_OnlyTouchesInFallback(t *testing.T) {
 		t.Fatalf("setFallbackCondition() unexpected error: %v", err)
 	}
 
-	latest := &workloadsv1.WorkloadClass{}
+	latest := &workloadsv1alpha1.WorkloadClass{}
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(wc), latest); err != nil {
 		t.Fatalf("failed to get WorkloadClass: %v", err)
 	}
-	if latest.Status.MaintenanceReadiness != workloadsv1.ReadinessNotReady {
+	if latest.Status.MaintenanceReadiness != workloadsv1alpha1.ReadinessNotReady {
 		t.Errorf("MaintenanceReadiness changed to %q", latest.Status.MaintenanceReadiness)
 	}
-	for _, ct := range []string{workloadsv1.ConditionTypeValidated, workloadsv1.ConditionTypePlacementPluginAttached, workloadsv1.ConditionTypeInFallback} {
+	for _, ct := range []string{workloadsv1alpha1.ConditionTypePlacementValidated, workloadsv1alpha1.ConditionTypePlacementPluginAttached, workloadsv1alpha1.ConditionTypeInFallback} {
 		if !meta.IsStatusConditionTrue(latest.Status.Conditions, ct) {
 			t.Errorf("expected %s=True after update", ct)
 		}
 	}
-	if !meta.IsStatusConditionTrue(wc.Status.Conditions, workloadsv1.ConditionTypeInFallback) {
+	if !meta.IsStatusConditionTrue(wc.Status.Conditions, workloadsv1alpha1.ConditionTypeInFallback) {
 		t.Errorf("expected the in-memory WorkloadClass to reflect the update")
 	}
 }
 
-func TestPodPlacementChangePredicate(t *testing.T) {
-	p := podPlacementChangePredicate()
-	pending := onDemandPod("p", "")
-	bound := onDemandPod("p", "node-1")
-	terminating := bound.DeepCopy()
-	now := metav1.Now()
-	terminating.DeletionTimestamp = &now
-	succeeded := bound.DeepCopy()
-	succeeded.Status.Phase = corev1.PodSucceeded
-	relabeled := bound.DeepCopy()
-	relabeled.Labels["extra"] = "label"
+func TestPodFallbackStartTime(t *testing.T) {
+	created := time.Date(2026, 9, 18, 10, 0, 0, 0, time.UTC)
+	scheduled := created.Add(time.Minute)
+	started := created.Add(2 * time.Minute)
 
-	if p.Create(event.CreateEvent{Object: pending}) {
-		t.Errorf("expected create of an unscheduled Pod to be filtered")
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(created)}}
+	if got := podFallbackStartTime(pod); !got.Equal(created) {
+		t.Errorf("with no status, got %v, want creation time %v", got, created)
 	}
-	if !p.Create(event.CreateEvent{Object: bound}) {
-		t.Errorf("expected create of a scheduled Pod to pass")
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(scheduled)}}
+	if got := podFallbackStartTime(pod); !got.Equal(scheduled) {
+		t.Errorf("with PodScheduled, got %v, want scheduled time %v", got, scheduled)
 	}
-	updateCases := []struct {
-		name     string
-		old, new *corev1.Pod
-		want     bool
-	}{
-		{name: "binding to a node passes", old: pending, new: bound, want: true},
-		{name: "starting to terminate passes", old: bound, new: terminating, want: true},
-		{name: "reaching a terminal phase passes", old: bound, new: succeeded, want: true},
-		{name: "unrelated update is filtered", old: bound, new: relabeled, want: false},
-	}
-	for _, tc := range updateCases {
-		if got := p.Update(event.UpdateEvent{ObjectOld: tc.old, ObjectNew: tc.new}); got != tc.want {
-			t.Errorf("%s: Update() = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-	if !p.Delete(event.DeleteEvent{Object: bound}) {
-		t.Errorf("expected delete to pass")
+	startTime := metav1.NewTime(started)
+	pod.Status.StartTime = &startTime
+	if got := podFallbackStartTime(pod); !got.Equal(started) {
+		t.Errorf("with StartTime, got %v, want start time %v", got, started)
 	}
 }
 
-func TestFindWorkloadClassForPod(t *testing.T) {
+func TestClassifyWorkloadPods_ClassifiesEachNodeFromASingleRead(t *testing.T) {
 	scheme := newGKESpotScheme()
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
-	pod := onDemandPod("p", "node-1")
+	wc := newManagedWC(fallbackCS("100%"))
+	res := &gkev1.FallbackReservationPolicy{Name: "ml-a3-res"}
+	resNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "res-node-1", Labels: map[string]string{
+		utils.ReservationAffinityLabelKey: utils.ReservationAffinitySpecificValue,
+		utils.ReservationNameLabelKey:     "ml-a3-res",
+	}}}
+
+	var nodeGets int
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(spotNodeObj.DeepCopy(), onDemandNodeObj.DeepCopy(), resNode, wc,
+			spotTargetedPod("spot-1", "spot-node-1"), spotTargetedPod("spot-2", "spot-node-1"),
+			spotTargetedPod("reserved-1", "res-node-1"),
+			spotTargetedPod("fallback-1", "ondemand-node-1"),
+			spotTargetedPod("preempted-1", "deleted-spot-node"),
+			spotTargetedPod("pending-1", "")).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Node); ok {
+					nodeGets++
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.NodeList); ok {
+					t.Errorf("classifyWorkloadPods listed Nodes; want per-node reads")
+				}
+				return cl.List(ctx, list, opts...)
+			},
+		}).Build()
+	r := &GKESpotPlacementReconciler{Client: c, Scheme: scheme}
+
+	pods, err := r.classifyWorkloadPods(context.Background(), wc, res)
+	if err != nil {
+		t.Fatalf("classifyWorkloadPods() unexpected error: %v", err)
+	}
+	if pods.active != 6 || pods.spot != 2 || pods.pendingSpot != 2 || len(pods.fallback) != 1 || pods.fallback[0].Name != "fallback-1" {
+		t.Errorf("classifyWorkloadPods() = active %d, spot %d, pendingSpot %d, fallback %v; want 6, 2, 2, [fallback-1]",
+			pods.active, pods.spot, pods.pendingSpot, podNames(pods.fallback))
+	}
+	// One read per distinct node: spot-node-1, res-node-1, ondemand-node-1, deleted-spot-node.
+	if nodeGets != 4 {
+		t.Errorf("Node reads = %d, want 4 (each node read once)", nodeGets)
+	}
+}
+
+func TestClassifyWorkloadPods_PropagatesNodeReadErrors(t *testing.T) {
+	scheme := newGKESpotScheme()
+	wc := newManagedWC(fallbackCS("100%"))
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(onDemandNodeObj.DeepCopy(), wc, spotTargetedPod("fallback-1", "ondemand-node-1")).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Node); ok {
+					return errors.New("cache unavailable")
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	r := &GKESpotPlacementReconciler{Client: c, Scheme: scheme}
+
+	if _, err := r.classifyWorkloadPods(context.Background(), wc, nil); err == nil {
+		t.Errorf("classifyWorkloadPods() error = nil, want the Node read error")
+	}
+}
+
+func TestGKESpotPlacementPolicyPredicate(t *testing.T) {
+	p := gkeSpotPlacementPolicyPredicate()
+	base := newPolicy(gkev1.SpotReversionPolicy{Action: gkev1.NoneReversionAction})
+	base.Generation = 1
+	base.Status.Conditions[0].ObservedGeneration = 1
+
+	edited := base.DeepCopy()
+	edited.Generation = 2
+
+	revalidated := edited.DeepCopy()
+	revalidated.Status.Conditions[0].ObservedGeneration = 2
+
+	invalidated := revalidated.DeepCopy()
+	invalidated.Status.Conditions[0].Status = metav1.ConditionFalse
+
+	unvalidated := base.DeepCopy()
+	unvalidated.Status.Conditions = nil
+
+	deleting := base.DeepCopy()
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+
+	relabeled := base.DeepCopy()
+	relabeled.Labels = map[string]string{"extra": "label"}
 
 	testCases := []struct {
-		name string
-		wc   *workloadsv1.WorkloadClass
-		pod  *corev1.Pod
-		want int
+		name     string
+		old, new *gkev1.GKESpotPlacementPolicy
+		want     bool
 	}{
-		{name: "tracked WorkloadClass is enqueued", wc: newManagedWC(fallbackCS("100%")), pod: pod, want: 1},
-		{name: "FallbackAction Fail is not enqueued", wc: newManagedWC(&workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFail}), pod: pod, want: 0},
-		{name: "other plugin's WorkloadClass is not enqueued", wc: func() *workloadsv1.WorkloadClass {
-			wc := newManagedWC(fallbackCS("100%"))
-			wc.Spec.InfrastructureProfileRef = &workloadsv1.InfrastructureProfileReference{Kind: "KarpenterSpotPolicy", Name: "k"}
-			return wc
-		}(), pod: pod, want: 0},
-		{name: "Pod matching no WorkloadClass is not enqueued", wc: newManagedWC(fallbackCS("100%")), pod: func() *corev1.Pod {
-			p := onDemandPod("p", "node-1")
-			p.Labels = map[string]string{"app": "other"}
-			return p
-		}(), want: 0},
-		{name: "namespace without WorkloadClasses is skipped", wc: nil, pod: pod, want: 0},
+		{name: "spec edit passes", old: base, new: edited, want: true},
+		{name: "Validated observed for the new generation passes", old: edited, new: revalidated, want: true},
+		{name: "Validated becoming False passes", old: revalidated, new: invalidated, want: true},
+		{name: "Validated being set passes", old: unvalidated, new: base, want: true},
+		{name: "deletion starting passes", old: base, new: deleting, want: true},
+		{name: "metadata-only update is filtered", old: base, new: relabeled, want: false},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			objs := []client.Object{ns}
-			if tc.wc != nil {
-				objs = append(objs, tc.wc)
-			}
-			r := &GKESpotPlacementReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(), Scheme: scheme}
-			if got := len(r.findWorkloadClassForPod(context.Background(), tc.pod)); got != tc.want {
-				t.Errorf("findWorkloadClassForPod() returned %d requests, want %d", got, tc.want)
+			if got := p.Update(event.UpdateEvent{ObjectOld: tc.old, ObjectNew: tc.new}); got != tc.want {
+				t.Errorf("Update() = %v, want %v", got, tc.want)
 			}
 		})
 	}
+	if !p.Create(event.CreateEvent{Object: base}) || !p.Delete(event.DeleteEvent{Object: base}) {
+		t.Errorf("expected create and delete events to pass")
+	}
 }
 
-func TestFindWorkloadClassesForPolicy(t *testing.T) {
+func podNames(pods []corev1.Pod) []string {
+	names := make([]string, 0, len(pods))
+	for i := range pods {
+		names = append(names, pods[i].Name)
+	}
+	return names
+}
+
+func TestClassifyWorkloadPods_TerminatingFallbackRequiresAKnownOnDemandNode(t *testing.T) {
 	scheme := newGKESpotScheme()
-
-	matchingWC := newManagedWC(fallbackCS("100%"))
-	failWC := newManagedWC(&workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFail})
-	failWC.Name = "fail-wc"
-	otherPolicyWC := newManagedWC(fallbackCS("100%"))
-	otherPolicyWC.Name = "other-policy-wc"
-	otherPolicyWC.Spec.InfrastructureProfileRef = &workloadsv1.InfrastructureProfileReference{Kind: "GKESpotPlacementPolicy", Name: "other-policy"}
-	noRefWC := newManagedWC(fallbackCS("100%"))
-	noRefWC.Name = "no-ref-wc"
-	noRefWC.Spec.InfrastructureProfileRef = nil
-
-	r := &GKESpotPlacementReconciler{
-		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(matchingWC, failWC, otherPolicyWC, noRefWC).Build(),
-		Scheme: scheme,
+	wc := newManagedWC(fallbackCS("100%"))
+	terminating := func(name, nodeName string) *corev1.Pod {
+		pod := spotTargetedPod(name, nodeName)
+		now := metav1.Now()
+		pod.DeletionTimestamp = &now
+		pod.Finalizers = []string{"test/keep"}
+		return pod
 	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(spotNodeObj.DeepCopy(), onDemandNodeObj.DeepCopy(), wc,
+			terminating("evicted-1", "ondemand-node-1"),
+			terminating("preempted-1", "spot-node-1"),
+			terminating("orphaned-1", "deleted-node")).
+		Build()
+	r := &GKESpotPlacementReconciler{Client: c, Scheme: scheme}
 
-	policy := newPolicy(workloadsv1.SpotReversionPolicy{Action: workloadsv1.ActiveReversionAction})
-	reqs := r.findWorkloadClassesForPolicy(context.Background(), policy)
-	if len(reqs) != 1 || reqs[0].Name != matchingWC.Name || reqs[0].Namespace != matchingWC.Namespace {
-		t.Errorf("expected a single reconcile request for %s/%s, got %v", matchingWC.Namespace, matchingWC.Name, reqs)
+	pods, err := r.classifyWorkloadPods(context.Background(), wc, nil)
+	if err != nil {
+		t.Fatalf("classifyWorkloadPods() unexpected error: %v", err)
 	}
-
-	if reqs := r.findWorkloadClassesForPolicy(context.Background(), &workloadsv1.GKESpotPlacementPolicy{ObjectMeta: metav1.ObjectMeta{Name: "unused"}}); len(reqs) != 0 {
-		t.Errorf("expected 0 reconcile requests for unused policy, got %d", len(reqs))
-	}
-	if reqs := r.findWorkloadClassesForPolicy(context.Background(), nil); len(reqs) != 0 {
-		t.Errorf("expected 0 reconcile requests for nil object, got %d", len(reqs))
+	if pods.terminatingFallback != 1 {
+		t.Errorf("terminatingFallback = %d, want 1 (only the Pod on the known On-Demand node)", pods.terminatingFallback)
 	}
 }

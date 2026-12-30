@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -28,14 +28,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/internal/utils"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 func newSpotCapacityScheme() *runtime.Scheme {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(corev1.AddToScheme(scheme))
-	utilruntime.Must(workloadsv1.AddToScheme(scheme))
+	utilruntime.Must(workloadsv1alpha1.AddToScheme(scheme))
 	return scheme
 }
 
@@ -59,6 +59,15 @@ func spotNode(name string, ready, unschedulable bool) *corev1.Node {
 }
 
 func TestCheckSpotCapacity(t *testing.T) {
+	// poolNode returns a Ready node in the given GKE node pool.
+	poolNode := func(name, pool string, spot bool) *corev1.Node {
+		n := spotNode(name, true, false)
+		n.Labels = map[string]string{gkeNodePoolLabelKey: pool}
+		if spot {
+			n.Labels[utils.SpotLabelKey] = utils.SpotLabelValue
+		}
+		return n
+	}
 	testCases := []struct {
 		name    string
 		objects []client.Object
@@ -194,6 +203,106 @@ nodeGroups:
 			name: "ConfigMap missing and no Spot nodes returns false",
 			want: false,
 		},
+		{
+			name: "Full instance group URLs: a project ID containing spot does not make On-Demand pools look like Spot",
+			objects: []client.Object{autoscalerStatusConfigMap(`
+nodeGroups:
+- name: https://www.googleapis.com/compute/v1/projects/my-spot-project/zones/us-central1-a/instanceGroups/gke-prod-default-pool-1a2b3c4d-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: NoActivity
+- name: https://www.googleapis.com/compute/v1/projects/my-spot-project/zones/us-central1-a/instanceGroups/gke-prod-spot-pool-5e6f7a8b-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: Backoff
+    backoffInfo:
+      errorCode: ZONE_RESOURCE_POOL_EXHAUSTED
+`)},
+			want: false,
+		},
+		{
+			name: "Cluster name containing spot: known On-Demand pools are excluded via their Nodes",
+			objects: []client.Object{
+				autoscalerStatusConfigMap(`
+nodeGroups:
+- name: https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a/instanceGroups/gke-spotcluster-default-pool-1a2b3c4d-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: NoActivity
+- name: https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a/instanceGroups/gke-spotcluster-batch-5e6f7a8b-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: Backoff
+    backoffInfo:
+      errorCode: ZONE_RESOURCE_POOL_EXHAUSTED
+`),
+				poolNode("od-node", "default-pool", false),
+				poolNode("spot-node", "batch", true),
+			},
+			want: false,
+		},
+		{
+			name: "Cluster name containing spot: a Spot pool scaled to zero is still found after the cluster prefix",
+			objects: []client.Object{
+				autoscalerStatusConfigMap(`
+nodeGroups:
+- name: gke-spotcluster-default-pool-1a2b3c4d-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: NoActivity
+- name: gke-spotcluster-spot-pool-5e6f7a8b-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: Backoff
+    backoffInfo:
+      errorCode: ZONE_RESOURCE_POOL_EXHAUSTED
+`),
+				poolNode("od-node", "default-pool", false),
+			},
+			want: false,
+		},
+		{
+			name: "The longest matching node pool wins",
+			objects: []client.Object{
+				autoscalerStatusConfigMap(`
+nodeGroups:
+- name: gke-prod-spot-pool-5e6f7a8b-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: NoActivity
+`),
+				poolNode("od-node", "pool", false),
+				poolNode("spot-node", "spot-pool", true),
+			},
+			want: true,
+		},
+		{
+			name: "ConfigMap missing and Spot node being deleted returns false",
+			objects: []client.Object{func() *corev1.Node {
+				n := spotNode("spot-node-deleting", true, false)
+				now := metav1.Now()
+				n.DeletionTimestamp = &now
+				n.Finalizers = []string{"test/keep"}
+				return n
+			}()},
+			want: false,
+		},
+		{
+			name: "ConfigMap missing and Spot node being scaled down by the cluster autoscaler returns false",
+			objects: []client.Object{func() *corev1.Node {
+				n := spotNode("spot-node-scaling-down", true, false)
+				n.Spec.Taints = []corev1.Taint{{Key: toBeDeletedByClusterAutoscalerTaint, Effect: corev1.TaintEffectNoSchedule}}
+				return n
+			}()},
+			want: false,
+		},
 	}
 
 	scheme := newSpotCapacityScheme()
@@ -219,15 +328,16 @@ func TestFindWorkloadClassesForClusterAutoscalerStatus(t *testing.T) {
 	scheme := newSpotCapacityScheme()
 
 	spotWC := makeWC("spot-wc", metav1.Now())
-	spotWC.Spec.CapacityStrategy = &workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}
+	spotWC.Spec.InfrastructureProfileRef = gkePolicyRef()
+	spotWC.Spec.CapacityStrategy = &workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFallbackToOnDemand}
 	failWC := makeWC("fail-wc", metav1.Now())
-	failWC.Spec.CapacityStrategy = &workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFail}
+	failWC.Spec.CapacityStrategy = &workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFail}
 	onDemandWC := makeWC("on-demand-wc", metav1.Now())
-	onDemandWC.Spec.CapacityStrategy = &workloadsv1.CapacityStrategy{Type: workloadsv1.SpotPlacementTypeOnDemand}
+	onDemandWC.Spec.CapacityStrategy = &workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeOnDemand}
 	noStrategyWC := makeWC("no-strategy-wc", metav1.Now())
 	otherPluginWC := makeWC("other-plugin-wc", metav1.Now())
-	otherPluginWC.Spec.CapacityStrategy = &workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}
-	otherPluginWC.Spec.InfrastructureProfileRef = &workloadsv1.InfrastructureProfileReference{Kind: "KarpenterSpotPolicy", Name: "k"}
+	otherPluginWC.Spec.CapacityStrategy = &workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFallbackToOnDemand}
+	otherPluginWC.Spec.InfrastructureProfileRef = &workloadsv1alpha1.InfrastructureProfileReference{Kind: "KarpenterSpotPolicy", Name: "k"}
 
 	r := &GKESpotPlacementReconciler{
 		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(spotWC, failWC, onDemandWC, noStrategyWC, otherPluginWC).Build(),
@@ -258,11 +368,12 @@ func TestFindWorkloadClassesForSpotNode(t *testing.T) {
 	scheme := newSpotCapacityScheme()
 
 	spotWC := makeWC("spot-wc", metav1.Now())
-	spotWC.Spec.CapacityStrategy = &workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}
+	spotWC.Spec.InfrastructureProfileRef = gkePolicyRef()
+	spotWC.Spec.CapacityStrategy = &workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFallbackToOnDemand}
 	failWC := makeWC("fail-wc", metav1.Now())
-	failWC.Spec.CapacityStrategy = &workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFail}
+	failWC.Spec.CapacityStrategy = &workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFail}
 	onDemandWC := makeWC("on-demand-wc", metav1.Now())
-	onDemandWC.Spec.CapacityStrategy = &workloadsv1.CapacityStrategy{Type: workloadsv1.SpotPlacementTypeOnDemand}
+	onDemandWC.Spec.CapacityStrategy = &workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeOnDemand}
 
 	r := &GKESpotPlacementReconciler{
 		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(spotWC, failWC, onDemandWC).Build(),
@@ -357,6 +468,54 @@ nodeGroups:
     status: Healthy
 `
 		unparsable = "nodeGroups: [this is: not valid"
+		// A cluster whose name contains "spot": its On-Demand default-pool group recovers from Backoff.
+		spotClusterDefaultPoolBackoff = `
+nodeGroups:
+- name: https://www.googleapis.com/compute/v1/projects/p/zones/z/instanceGroups/gke-spot-cluster-default-pool-1234-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: NoActivity
+- name: https://www.googleapis.com/compute/v1/projects/p/zones/z/instanceGroups/gke-spot-cluster-batch-pool-5678-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: Backoff
+    backoffInfo:
+      errorCode: ZONE_RESOURCE_POOL_EXHAUSTED
+`
+		spotClusterDefaultPoolHealthy = `
+nodeGroups:
+- name: https://www.googleapis.com/compute/v1/projects/p/zones/z/instanceGroups/gke-spot-cluster-default-pool-1234-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: NoActivity
+- name: https://www.googleapis.com/compute/v1/projects/p/zones/z/instanceGroups/gke-spot-cluster-batch-pool-5678-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: NoActivity
+`
+		// A Spot node pool whose name does not contain "spot" (only its Nodes identify it as Spot).
+		preemptiblePoolBackoff = `
+nodeGroups:
+- name: gke-cluster-batch-pool-1234-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: Backoff
+    backoffInfo:
+      errorCode: ZONE_RESOURCE_POOL_EXHAUSTED
+`
+		preemptiblePoolHealthy = `
+nodeGroups:
+- name: gke-cluster-batch-pool-1234-grp
+  health:
+    status: Healthy
+  scaleUp:
+    status: NoActivity
+`
 	)
 
 	otherCM := func(status string) *corev1.ConfigMap {
@@ -377,7 +536,20 @@ nodeGroups:
 		{name: "Backoff to Healthy passes", old: autoscalerStatusConfigMap(spotBackoff), new: autoscalerStatusConfigMap(spotHealthy), want: true},
 		{name: "Spot node groups disappearing (switch to node fallback) passes", old: autoscalerStatusConfigMap(spotBackoff), new: autoscalerStatusConfigMap(noSpotGroups), want: true},
 		{name: "status becoming unparsable passes", old: autoscalerStatusConfigMap(noSpotGroups), new: autoscalerStatusConfigMap(unparsable), want: true},
-		{name: "empty to no Spot node groups is filtered", old: autoscalerStatusConfigMap(""), new: autoscalerStatusConfigMap(noSpotGroups), want: false},
+		{name: "empty to node groups being reported passes", old: autoscalerStatusConfigMap(""), new: autoscalerStatusConfigMap(noSpotGroups), want: true},
+		{name: "unchanged node groups (no Spot node groups) is filtered", old: autoscalerStatusConfigMap(noSpotGroups), new: autoscalerStatusConfigMap(noSpotGroups), want: false},
+		{
+			name: "Backoff to Healthy passes when the cluster name contains spot",
+			old:  autoscalerStatusConfigMap(spotClusterDefaultPoolBackoff),
+			new:  autoscalerStatusConfigMap(spotClusterDefaultPoolHealthy),
+			want: true,
+		},
+		{
+			name: "Backoff to Healthy passes when the Spot node pool name does not contain spot",
+			old:  autoscalerStatusConfigMap(preemptiblePoolBackoff),
+			new:  autoscalerStatusConfigMap(preemptiblePoolHealthy),
+			want: true,
+		},
 		{name: "unrelated ConfigMap is filtered", old: otherCM(spotHealthy), new: otherCM(spotBackoff), want: false},
 	}
 	for _, tc := range updateCases {

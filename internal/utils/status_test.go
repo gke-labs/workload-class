@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -30,7 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 type countingReader struct {
@@ -45,20 +45,18 @@ func (r *countingReader) Get(ctx context.Context, key client.ObjectKey, obj clie
 
 func TestUpdateWorkloadClassStatus(t *testing.T) {
 	scheme := runtime.NewScheme()
-	if err := workloadsv1.AddToScheme(scheme); err != nil {
+	if err := workloadsv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add scheme: %v", err)
 	}
-	wcGR := schema.GroupResource{Group: "workloads.gke.io", Resource: "workloadclasses"}
+	wcGR := schema.GroupResource{Group: workloadsv1alpha1.GroupVersion.Group, Resource: "workloadclasses"}
 
 	t.Run("retries_on_conflict_and_preserves_concurrent_conditions", func(t *testing.T) {
-		wc := &workloadsv1.WorkloadClass{
+		wc := &workloadsv1alpha1.WorkloadClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: "default"},
-			Status: workloadsv1.WorkloadClassStatus{Conditions: []metav1.Condition{{
-				Type: workloadsv1.ConditionTypeInFallback, Status: metav1.ConditionTrue, Reason: workloadsv1.ReasonFallbackActive,
-			}}},
+			Status:     workloadsv1alpha1.WorkloadClassStatus{MaintenanceReadiness: workloadsv1alpha1.ReadinessReady},
 		}
 		attempts := 0
-		fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&workloadsv1.WorkloadClass{}).WithObjects(wc).
+		fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&workloadsv1alpha1.WorkloadClass{}).WithObjects(wc).
 			WithInterceptorFuncs(interceptor.Funcs{
 				SubResourceUpdate: func(ctx context.Context, c client.Client, _ string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 					if attempts++; attempts == 1 {
@@ -67,11 +65,12 @@ func TestUpdateWorkloadClassStatus(t *testing.T) {
 					return c.Status().Update(ctx, obj, opts...)
 				},
 			}).Build()
-		callerWC := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: "default"}}
+		callerWC := &workloadsv1alpha1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: "default"}}
 		reader := &countingReader{Reader: fc}
-		err := UpdateWorkloadClassStatus(t.Context(), fc, reader, callerWC, func(latest *workloadsv1.WorkloadClass) bool {
-			latest.Status.MaintenanceReadiness = workloadsv1.ReadinessReady
-			return true
+		err := UpdateWorkloadClassStatus(t.Context(), fc, reader, callerWC, func(latest *workloadsv1alpha1.WorkloadClass) bool {
+			return meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{
+				Type: workloadsv1alpha1.ConditionTypeInFallback, Status: metav1.ConditionTrue, Reason: workloadsv1alpha1.ReasonFallbackActive,
+			})
 		})
 		if err != nil {
 			t.Fatalf("UpdateWorkloadClassStatus() error = %v", err)
@@ -79,15 +78,15 @@ func TestUpdateWorkloadClassStatus(t *testing.T) {
 		if attempts != 2 || reader.gets != 1 {
 			t.Errorf("got (attempts=%d, readerGets=%d), want (2, 1)", attempts, reader.gets)
 		}
-		if callerWC.Status.MaintenanceReadiness != workloadsv1.ReadinessReady || !meta.IsStatusConditionTrue(callerWC.Status.Conditions, workloadsv1.ConditionTypeInFallback) {
+		if callerWC.Status.MaintenanceReadiness != workloadsv1alpha1.ReadinessReady || !meta.IsStatusConditionTrue(callerWC.Status.Conditions, workloadsv1alpha1.ConditionTypeInFallback) {
 			t.Errorf("unexpected callerWC status: %+v", callerWC.Status)
 		}
 	})
 
 	t.Run("skips_update_and_avoids_uncached_reader_in_steady_state", func(t *testing.T) {
-		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: "default"}}
+		wc := &workloadsv1alpha1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: "default"}}
 		called := false
-		fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&workloadsv1.WorkloadClass{}).WithObjects(wc).
+		fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&workloadsv1alpha1.WorkloadClass{}).WithObjects(wc).
 			WithInterceptorFuncs(interceptor.Funcs{
 				SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
 					called = true
@@ -95,7 +94,7 @@ func TestUpdateWorkloadClassStatus(t *testing.T) {
 				},
 			}).Build()
 		reader := &countingReader{Reader: fc}
-		if err := UpdateWorkloadClassStatus(t.Context(), fc, reader, wc.DeepCopy(), func(*workloadsv1.WorkloadClass) bool { return false }); err != nil {
+		if err := UpdateWorkloadClassStatus(t.Context(), fc, reader, wc.DeepCopy(), func(*workloadsv1alpha1.WorkloadClass) bool { return false }); err != nil {
 			t.Fatalf("UpdateWorkloadClassStatus() error = %v", err)
 		}
 		if called || reader.gets != 0 {
@@ -104,12 +103,12 @@ func TestUpdateWorkloadClassStatus(t *testing.T) {
 	})
 
 	t.Run("retry_with_nil_reader_falls_back_to_client", func(t *testing.T) {
-		wc := &workloadsv1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: "default"}}
+		wc := &workloadsv1alpha1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: "default"}}
 		fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(wc).Build()
 		attempts := 0
 		err := RetryOnConflictWithReader(fc, nil, func(rc client.Client) error {
 			attempts++
-			if getErr := rc.Get(t.Context(), client.ObjectKeyFromObject(wc), &workloadsv1.WorkloadClass{}); getErr != nil {
+			if getErr := rc.Get(t.Context(), client.ObjectKeyFromObject(wc), &workloadsv1alpha1.WorkloadClass{}); getErr != nil {
 				return getErr
 			}
 			if attempts == 1 {

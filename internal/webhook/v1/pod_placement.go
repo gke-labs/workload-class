@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,16 +18,14 @@ package v1
 
 import (
 	"context"
-	"fmt"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/internal/utils"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 const (
@@ -69,47 +67,17 @@ type existingPodCounts struct {
 	fallback int
 }
 
-// isWorkloadInFallback reports whether the WorkloadClass is currently running Pods on On-Demand fallback.
-// It honors the InFallback condition when set and otherwise inspects existing Pods: a Pod that was
-// targeted for Spot but is running on a non-Spot, non-reservation node indicates the workload has fallen back.
-func (d *PodPlacementDefaulter) isWorkloadInFallback(ctx context.Context, incomingPod *corev1.Pod, wc *workloadsv1.WorkloadClass, spotPolicy *workloadsv1.GKESpotPlacementPolicy) bool {
-	if meta.IsStatusConditionTrue(wc.Status.Conditions, workloadsv1.ConditionTypeInFallback) {
-		return true
-	}
-
-	counts, err := d.countWorkloadClassPods(ctx, incomingPod, wc, spotPolicy)
-	if err != nil {
-		podlog.Error(err, "Failed to list Pods to determine fallback state", "workloadClass", wc.Name, "namespace", incomingPod.Namespace)
-		return false
-	}
-	return counts.fallback > 0
-}
-
-// countExistingWorkloadClassPods returns how many active Pods selected by the WorkloadClass are
-// (or are targeted to be) on Spot, and the total number of active selected Pods.
-func (d *PodPlacementDefaulter) countExistingWorkloadClassPods(ctx context.Context, incomingPod *corev1.Pod, wc *workloadsv1.WorkloadClass) (spotCount, totalCount int) {
-	counts, err := d.countWorkloadClassPods(ctx, incomingPod, wc, nil)
-	if err != nil {
-		podlog.Error(err, "Failed to list Pods to compute Spot ratio", "workloadClass", wc.Name, "namespace", incomingPod.Namespace)
-		return 0, 0
-	}
-	return counts.effectiveSpot, counts.total
-}
-
 // countWorkloadClassPods classifies the active Pods selected by the WorkloadClass (excluding the incoming Pod)
 // in a single pass, caching node lookups so each distinct node is fetched at most once. Pods scheduled on
 // nodes matching spotPolicy.Spec.FallbackReservation are running on prepaid reserved capacity and are not
 // counted as On-Demand fallback.
-func (d *PodPlacementDefaulter) countWorkloadClassPods(ctx context.Context, incomingPod *corev1.Pod, wc *workloadsv1.WorkloadClass, spotPolicy *workloadsv1.GKESpotPlacementPolicy) (existingPodCounts, error) {
+func (d *PodPlacementDefaulter) countWorkloadClassPods(ctx context.Context, incomingPod *corev1.Pod, wc *workloadsv1alpha1.WorkloadClass, spotPolicy *gkev1.GKESpotPlacementPolicy) (existingPodCounts, error) {
 	pods, err := d.listWorkloadClassPods(ctx, incomingPod, wc)
 	if err != nil {
 		return existingPodCounts{}, err
 	}
 
-	var fallbackRes *workloadsv1.FallbackReservationPolicy
-	if spotPolicy != nil {
-		fallbackRes = spotPolicy.Spec.FallbackReservation
-	}
+	fallbackRes := spotPolicy.Spec.FallbackReservation
 
 	nodes := make(map[string]podNodeClass)
 	lookupNode := func(nodeName string) podNodeClass {
@@ -148,44 +116,23 @@ func (d *PodPlacementDefaulter) countWorkloadClassPods(ctx context.Context, inco
 	return counts, nil
 }
 
-// listWorkloadClassPods lists active (non-terminating, non-terminal) Pods in the incoming Pod's namespace
-// that the WorkloadClass applies to, excluding the incoming Pod itself (see utils.WorkloadClassPodSelector: a
-// nil PodSelector, or the WorkloadClass being the namespace's enforced WorkloadClass, selects all Pods in the namespace). When
-// multiple WorkloadClasses exist in the namespace, each Pod is only counted for its best-matching WorkloadClass.
-func (d *PodPlacementDefaulter) listWorkloadClassPods(ctx context.Context, incomingPod *corev1.Pod, wc *workloadsv1.WorkloadClass) ([]*corev1.Pod, error) {
-	selector, err := utils.WorkloadClassPodSelector(ctx, d.Client, wc)
+// listWorkloadClassPods lists the active (non-terminating, non-terminal) Pods governed by the WorkloadClass (see
+// utils.GovernedPods), excluding the incoming Pod itself. Each Pod is only counted for its best-matching
+// WorkloadClass.
+func (d *PodPlacementDefaulter) listWorkloadClassPods(ctx context.Context, incomingPod *corev1.Pod, wc *workloadsv1alpha1.WorkloadClass) ([]*corev1.Pod, error) {
+	governed, err := utils.GovernedPods(ctx, d.Client, wc)
 	if err != nil {
 		return nil, err
 	}
 
-	podList := &corev1.PodList{}
-	if err := d.Client.List(ctx, podList, client.InNamespace(incomingPod.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return nil, err
-	}
-
-	wcs := &workloadsv1.WorkloadClassList{}
-	if err := d.Client.List(ctx, wcs, client.InNamespace(incomingPod.Namespace)); err != nil {
-		return nil, err
-	}
-	checkBestMatch := len(wcs.Items) > 1
-
 	var pods []*corev1.Pod
-	for i := range podList.Items {
-		existing := &podList.Items[i]
+	for i := range governed {
+		existing := &governed[i]
 		if !utils.IsPodActive(existing) {
 			continue
 		}
 		if incomingPod.Name != "" && existing.Name == incomingPod.Name {
 			continue
-		}
-		if checkBestMatch {
-			bestMatch, err := utils.FindBestMatchWorkloadClass(ctx, d.Client, nil, existing)
-			if err != nil {
-				return nil, fmt.Errorf("failed to find best match WorkloadClass for Pod %s: %w", existing.Name, err)
-			}
-			if bestMatch == nil || bestMatch.Name != wc.Name {
-				continue
-			}
 		}
 		pods = append(pods, existing)
 	}
@@ -198,7 +145,7 @@ type podNodeClass struct {
 	known      bool
 }
 
-func (d *PodPlacementDefaulter) classifyNode(ctx context.Context, nodeName string, res *workloadsv1.FallbackReservationPolicy) podNodeClass {
+func (d *PodPlacementDefaulter) classifyNode(ctx context.Context, nodeName string, res *gkev1.FallbackReservationPolicy) podNodeClass {
 	if nodeName == "" {
 		return podNodeClass{}
 	}
@@ -240,22 +187,19 @@ func mutateForOnDemand(pod *corev1.Pod) {
 //   - FallbackToOnDemand: the Pod prefers Spot nodes but may fall back to On-Demand nodes. If the
 //     GKESpotPlacementPolicy restricts fallback machine families, On-Demand fallback is limited to them.
 //
-// If a GKESpotPlacementPolicy is provided and specifies a CustomComputeClass, the Pod is targeted at
+// If the GKESpotPlacementPolicy specifies a CustomComputeClass, the Pod is targeted at
 // that class (with the matching NoSchedule toleration) unless it already selects a compute class.
 // When a Custom Compute Class is active, cloud.google.com/gke-provisioning is used instead of
 // cloud.google.com/gke-spot and machine-family selectors are omitted to comply with GKE Warden.
-func mutateForSpot(pod *corev1.Pod, fallbackAction workloadsv1.FallbackAction, spotPolicy *workloadsv1.GKESpotPlacementPolicy) {
-	var families []string
-	var reservation *workloadsv1.FallbackReservationPolicy
-	if spotPolicy != nil {
-		families = spotPolicy.Spec.FallbackAllowedMachineFamilies
-		reservation = spotPolicy.Spec.FallbackReservation
-	}
+func mutateForSpot(pod *corev1.Pod, fallbackAction workloadsv1alpha1.FallbackAction, spotPolicy *gkev1.GKESpotPlacementPolicy) {
+	// Do not share a backing array between the cached policy and the mutated Pod.
+	families := slices.Clone(spotPolicy.Spec.FallbackAllowedMachineFamilies)
+	reservation := spotPolicy.Spec.FallbackReservation
 
 	ensureSpotToleration(pod)
 	ccc := ensureComputeClass(pod, spotPolicy)
 
-	if fallbackAction == workloadsv1.FallbackActionFail {
+	if fallbackAction == workloadsv1alpha1.FallbackActionFail {
 		if ccc != "" {
 			delete(pod.Spec.NodeSelector, SpotLabelKey)
 			requireNodeSelectorTerms(pod, []corev1.NodeSelectorTerm{
@@ -269,6 +213,8 @@ func mutateForSpot(pod *corev1.Pod, fallbackAction workloadsv1.FallbackAction, s
 
 	// FallbackToOnDemand: prefer Spot capacity (weight 100), then matching specific reservation
 	// capacity if configured (weight 50), and finally plain On-Demand capacity (weight 0).
+	// A gke-spot nodeSelector would pin the Pod to Spot (and GKE Warden rejects it alongside a compute class).
+	delete(pod.Spec.NodeSelector, SpotLabelKey)
 	spotPref := spotIn()
 	nonSpotPref := spotDoesNotExist()
 	if ccc != "" {
@@ -302,7 +248,7 @@ func mutateForSpot(pod *corev1.Pod, fallbackAction workloadsv1.FallbackAction, s
 	}
 }
 
-func fallbackReservationRequirements(res *workloadsv1.FallbackReservationPolicy) []corev1.NodeSelectorRequirement {
+func fallbackReservationRequirements(res *gkev1.FallbackReservationPolicy) []corev1.NodeSelectorRequirement {
 	if res == nil || res.Name == "" {
 		return nil
 	}
@@ -323,7 +269,7 @@ func fallbackReservationRequirements(res *workloadsv1.FallbackReservationPolicy)
 // ensureComputeClass applies spotPolicy.Spec.CustomComputeClass if the Pod does not already select a
 // compute class, ensures the matching cloud.google.com/compute-class NoSchedule toleration is present,
 // and returns the active compute class name (or "" if none is selected).
-func ensureComputeClass(pod *corev1.Pod, spotPolicy *workloadsv1.GKESpotPlacementPolicy) string {
+func ensureComputeClass(pod *corev1.Pod, spotPolicy *gkev1.GKESpotPlacementPolicy) string {
 	ccc := pod.Spec.NodeSelector[ComputeClassLabelKey]
 	if ccc == "" && spotPolicy != nil && spotPolicy.Spec.CustomComputeClass != "" {
 		ccc = spotPolicy.Spec.CustomComputeClass

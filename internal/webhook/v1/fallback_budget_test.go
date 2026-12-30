@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@ package v1
 import (
 	"context"
 	"fmt"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -27,20 +28,23 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 // newFallbackGuardrail returns a WorkloadClassGuardrail whose gke-spot-placement constraint sets maxFallbackRatio.
-func newFallbackGuardrail(name, maxFallbackRatioJSON string) *workloadsv1.WorkloadClassGuardrail {
+func newFallbackGuardrail(name, maxFallbackRatioJSON string) *workloadsv1alpha1.WorkloadClassGuardrail {
 	raw := fmt.Sprintf(`{"fallback":{"allowFallbackToOnDemand":true,"maxFallbackRatio":%s}}`, maxFallbackRatioJSON)
-	return &workloadsv1.WorkloadClassGuardrail{
+	return &workloadsv1alpha1.WorkloadClassGuardrail{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec: workloadsv1.WorkloadClassGuardrailSpec{
-			PluginConstraints: &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{{
-					Name:       workloadsv1.PluginNameGKESpotPlacement,
+		Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+			Constraints: workloadsv1alpha1.Constraints{
+				Placement: []workloadsv1alpha1.PluginConstraint{{
+					Name:       gkev1.PluginNameGKESpotPlacement,
 					Parameters: &apiextensionsv1.JSON{Raw: []byte(raw)},
 				}},
 			},
@@ -86,13 +90,13 @@ var _ = Describe("Guardrail maxFallbackRatio", func() {
 
 	Context("Default with a fallback budget", func() {
 		var testCtx context.Context
-		fallbackCS := func() *workloadsv1.CapacityStrategy {
-			return &workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}
+		fallbackCS := func() *workloadsv1alpha1.CapacityStrategy {
+			return &workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFallbackToOnDemand}
 		}
 		// Lazy reversion: new Pods target Spot again after a fallback, so the budget check is reached. (Under
 		// None, in-fallback Pods are pinned to On-Demand before the budget is consulted; see the last spec.)
-		lazyPolicy := func() *workloadsv1.GKESpotPlacementPolicy {
-			return newSpotPolicy(workloadsv1.GKESpotPlacementPolicySpec{Reversion: workloadsv1.SpotReversionPolicy{Action: workloadsv1.LazyReversionAction}})
+		lazyPolicy := func() *gkev1.GKESpotPlacementPolicy {
+			return newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{Reversion: gkev1.SpotReversionPolicy{Action: gkev1.LazyReversionAction}})
 		}
 		// Two Spot-targeted Pods: one on a Spot node, one fallen back to an On-Demand node.
 		inFallbackObjects := func() []client.Object {
@@ -115,6 +119,55 @@ var _ = Describe("Guardrail maxFallbackRatio", func() {
 
 			expectRequiredSpot(pod)
 			Expect(pod.Spec.Affinity).To(BeNil())
+		})
+
+		It("records a FallbackBudgetExhausted event without the guardrail name", func() {
+			objs := append(inFallbackObjects(), newWorkloadClass(fallbackCS(), readyConditions()),
+				lazyPolicy(), newFallbackGuardrail("secret-cluster-guardrail", `"25%"`))
+			d := newDefaulter(objs...)
+			recorder := events.NewFakeRecorder(1)
+			d.Recorder = recorder
+			Expect(d.Default(testCtx, newIncomingPod())).To(Succeed())
+
+			var event string
+			Expect(recorder.Events).To(Receive(&event))
+			Expect(event).To(HavePrefix("Warning FallbackBudgetExhausted"))
+			Expect(event).To(ContainSubstring("1 of 2 Pods already on On-Demand fallback, guardrail maxFallbackRatio allows 25%"))
+			Expect(event).NotTo(ContainSubstring("secret-cluster-guardrail"))
+		})
+
+		It("applies the budget without emitting events on dry-run", func() {
+			objs := append(inFallbackObjects(), newWorkloadClass(fallbackCS(), readyConditions()),
+				lazyPolicy(), newFallbackGuardrail("default", `"25%"`))
+			d := newDefaulter(objs...)
+			recorder := events.NewFakeRecorder(1)
+			d.Recorder = recorder
+			req := admission.Request{}
+			dryRun := true
+			req.DryRun = &dryRun
+			pod := newIncomingPod()
+			Expect(d.Default(admission.NewContextWithRequest(testCtx, req), pod)).To(Succeed())
+			expectRequiredSpot(pod)
+			Expect(recorder.Events).NotTo(Receive())
+		})
+
+		It("ignores fallback budgets addressed to other plugins", func() {
+			g := newFallbackGuardrail("default", `"0%"`)
+			g.Spec.Constraints.Placement[0].Name = "other-plugin"
+			objs := append(inFallbackObjects(), newWorkloadClass(fallbackCS(), readyConditions()), lazyPolicy(), g)
+			pod := newIncomingPod()
+			Expect(newDefaulter(objs...).Default(testCtx, pod)).To(Succeed())
+			expectPreferredSpot(pod)
+		})
+
+		It("does not record an event while within the budget", func() {
+			objs := append(inFallbackObjects(), newWorkloadClass(fallbackCS(), readyConditions()),
+				lazyPolicy(), newFallbackGuardrail("default", `"67%"`))
+			d := newDefaulter(objs...)
+			recorder := events.NewFakeRecorder(1)
+			d.Recorder = recorder
+			Expect(d.Default(testCtx, newIncomingPod())).To(Succeed())
+			Expect(recorder.Events).NotTo(Receive())
 		})
 
 		It("allows fallback while within the percentage budget", func() {
@@ -162,7 +215,7 @@ var _ = Describe("Guardrail maxFallbackRatio", func() {
 
 		It("enforces the budget when InFallback is set even if no fallback Pod is visible", func() {
 			conds := append(readyConditions(), metav1.Condition{
-				Type: workloadsv1.ConditionTypeInFallback, Status: metav1.ConditionTrue, Reason: workloadsv1.ReasonFallbackActive,
+				Type: workloadsv1alpha1.ConditionTypeInFallback, Status: metav1.ConditionTrue, Reason: workloadsv1alpha1.ReasonFallbackActive,
 			})
 			objs := []client.Object{
 				newWorkloadClass(fallbackCS(), conds),
@@ -177,7 +230,7 @@ var _ = Describe("Guardrail maxFallbackRatio", func() {
 
 		It("ignores guardrails without a maxFallbackRatio", func() {
 			g := newFallbackGuardrail("default", `"25%"`)
-			g.Spec.PluginConstraints.Placement[0].Parameters.Raw = []byte(`{"enforcementMode":"Allowed"}`)
+			g.Spec.Constraints.Placement[0].Parameters.Raw = []byte(`{"enforcementMode":"Allowed"}`)
 			objs := append(inFallbackObjects(), newWorkloadClass(fallbackCS(), readyConditions()),
 				lazyPolicy(), g)
 			pod := newIncomingPod()
@@ -187,7 +240,7 @@ var _ = Describe("Guardrail maxFallbackRatio", func() {
 		})
 
 		It("does not affect Fail workloads, which never fall back", func() {
-			objs := append(inFallbackObjects(), newWorkloadClass(&workloadsv1.CapacityStrategy{}, readyConditions()),
+			objs := append(inFallbackObjects(), newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{}, readyConditions()),
 				lazyPolicy(), newFallbackGuardrail("default", `1`))
 			pod := newIncomingPod()
 			Expect(newDefaulter(objs...).Default(testCtx, pod)).To(Succeed())
@@ -198,7 +251,7 @@ var _ = Describe("Guardrail maxFallbackRatio", func() {
 		It("still pins to On-Demand under None reversion once in fallback (budget does not apply)", func() {
 			// None + in fallback keeps new Pods on On-Demand; that branch runs before the budget check.
 			objs := append(inFallbackObjects(), newWorkloadClass(fallbackCS(), readyConditions()),
-				newSpotPolicy(workloadsv1.GKESpotPlacementPolicySpec{Reversion: workloadsv1.SpotReversionPolicy{Action: workloadsv1.NoneReversionAction}}),
+				newSpotPolicy(gkev1.GKESpotPlacementPolicySpec{Reversion: gkev1.SpotReversionPolicy{Action: gkev1.NoneReversionAction}}),
 				newFallbackGuardrail("default", `1`))
 			pod := newIncomingPod()
 			Expect(newDefaulter(objs...).Default(testCtx, pod)).To(Succeed())
@@ -206,12 +259,15 @@ var _ = Describe("Guardrail maxFallbackRatio", func() {
 			expectOnDemand(pod)
 		})
 
-		It("does not count fallback Pods that best-match a more specific WorkloadClass", func() {
-			// general matches app=batch (specificity 1), while specific matches app=batch,tier=gpu (specificity 2).
+		It("does not count fallback Pods governed by an older overlapping WorkloadClass", func() {
+			// Both WorkloadClasses select the gpu Pod; the older one (gpu) governs it, so it does not count against
+			// the budget of batch, which governs the incoming Pod.
 			general := newWorkloadClass(fallbackCS(), readyConditions())
+			general.CreationTimestamp = metav1.NewTime(time.Now())
 
 			specific := newWorkloadClass(fallbackCS(), readyConditions())
 			specific.Name = "specific"
+			specific.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
 			specific.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "batch", "tier": "gpu"}}
 
 			specificFallbackPod := newExistingPod("gpu-0", "od-node", true)
@@ -222,7 +278,7 @@ var _ = Describe("Guardrail maxFallbackRatio", func() {
 				specificFallbackPod, newNode("od-node", false),
 				lazyPolicy(), newFallbackGuardrail("default", `1`),
 			}
-			// Incoming Pod has app=batch only, so it matches general (which has 0 fallback Pods of its own).
+			// Incoming Pod has app=batch only, so it matches only general, which governs no fallback Pods.
 			pod := newIncomingPod()
 			Expect(newDefaulter(objs...).Default(testCtx, pod)).To(Succeed())
 

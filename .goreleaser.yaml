@@ -1,8 +1,9 @@
-project_name: workload-class
+version: 2
+project_name: gke-spot
 dist: release-builds
 
 builds:
-  - main: ./cmd/main.go
+  - main: ./cmd
     binary: manager
     env:
       - CGO_ENABLED=0

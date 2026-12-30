@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -32,6 +32,10 @@ func TestParsePercentage(t *testing.T) {
 		{in: "-1%", wantErr: true},
 		{in: "abc%", wantErr: true},
 		{in: "", wantErr: true},
+		{in: "+50%", wantErr: true},
+		{in: "-0%", wantErr: true},
+		{in: "05%", wantErr: true},
+		{in: " 50%", wantErr: true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.in, func(t *testing.T) {

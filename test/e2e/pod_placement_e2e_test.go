@@ -1,7 +1,7 @@
 //go:build e2e
 
 /*
-Copyright 2026.
+Copyright 2026 The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -32,8 +32,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	gkev1 "github.com/gke-labs/workload-class/api/v1"
 	"github.com/gke-labs/workload-class/test/utils"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 // The GKE label keys are hardcoded (rather than imported from the webhook package) so that these tests
@@ -57,10 +58,10 @@ const (
 	consistentlyInterval = 2 * time.Second
 
 	// unschedulableLabel is used as a nodeSelector to keep "existing" Pods Pending without a node.
-	unschedulableLabel = "e2e.workloads.gke.io/unschedulable"
+	unschedulableLabel = "e2e.workloads.x-k8s.io/unschedulable"
 
 	placementForbiddenGuardrailYAML = `
-apiVersion: workloads.gke.io/v1
+apiVersion: workloads.x-k8s.io/v1alpha1
 kind: WorkloadClassGuardrail
 metadata:
   name: default
@@ -72,7 +73,6 @@ spec:
         - Sunday
       maxAllowedWindows: 2
       maxNonDisruptionDurationDays: 30
-  pluginConstraints:
     placement:
       - name: gke-spot-placement
         parameters:
@@ -84,16 +84,18 @@ spec:
 // Manifest builders
 // ---------------------------------------------------------------------------
 
-type wcOpt func(*workloadsv1.WorkloadClass)
+type wcOpt func(*workloadsv1alpha1.WorkloadClass)
 
 // newPlacementWorkloadClass builds a WorkloadClass in placementNS that selects Pods labeled app=<app>.
 // Each test uses its own app label so that stale objects from earlier tests (e.g. still in the webhook's
 // informer cache) never match the Pods of the current test.
-func newPlacementWorkloadClass(app string, cs *workloadsv1.CapacityStrategy, opts ...wcOpt) *workloadsv1.WorkloadClass {
-	wc := &workloadsv1.WorkloadClass{
-		TypeMeta:   metav1.TypeMeta{APIVersion: workloadsv1.GroupVersion.String(), Kind: "WorkloadClass"},
+func newPlacementWorkloadClass(
+	app string, cs *workloadsv1alpha1.CapacityStrategy, opts ...wcOpt,
+) *workloadsv1alpha1.WorkloadClass {
+	wc := &workloadsv1alpha1.WorkloadClass{
+		TypeMeta:   metav1.TypeMeta{APIVersion: workloadsv1alpha1.GroupVersion.String(), Kind: "WorkloadClass"},
 		ObjectMeta: metav1.ObjectMeta{Name: app, Namespace: placementNS},
-		Spec: workloadsv1.WorkloadClassSpec{
+		Spec: workloadsv1alpha1.WorkloadClassSpec{
 			PodSelector:      &metav1.LabelSelector{MatchLabels: map[string]string{"app": app}},
 			CapacityStrategy: cs,
 		},
@@ -105,24 +107,26 @@ func newPlacementWorkloadClass(app string, cs *workloadsv1.CapacityStrategy, opt
 }
 
 func withSpotPolicyRef() wcOpt {
-	return func(wc *workloadsv1.WorkloadClass) {
-		wc.Spec.InfrastructureProfileRef = &workloadsv1.InfrastructureProfileReference{
-			Group: workloadsv1.GroupVersion.Group,
-			Kind:  workloadsv1.GKESpotPlacementPolicyKind,
+	return func(wc *workloadsv1alpha1.WorkloadClass) {
+		wc.Spec.InfrastructureProfileRef = &workloadsv1alpha1.InfrastructureProfileReference{
+			Group: gkev1.GroupVersion.Group,
+			Kind:  gkev1.GKESpotPlacementPolicyKind,
 			Name:  placementPolicyName,
 		}
 	}
 }
 
 func withProfileRef(group, kind, name string) wcOpt {
-	return func(wc *workloadsv1.WorkloadClass) {
-		wc.Spec.InfrastructureProfileRef = &workloadsv1.InfrastructureProfileReference{Group: group, Kind: kind, Name: name}
+	return func(wc *workloadsv1alpha1.WorkloadClass) {
+		wc.Spec.InfrastructureProfileRef = &workloadsv1alpha1.InfrastructureProfileReference{
+			Group: group, Kind: kind, Name: name,
+		}
 	}
 }
 
-func newPlacementPolicy(spec workloadsv1.GKESpotPlacementPolicySpec) *workloadsv1.GKESpotPlacementPolicy {
-	return &workloadsv1.GKESpotPlacementPolicy{
-		TypeMeta:   metav1.TypeMeta{APIVersion: workloadsv1.GroupVersion.String(), Kind: "GKESpotPlacementPolicy"},
+func newPlacementPolicy(spec gkev1.GKESpotPlacementPolicySpec) *gkev1.GKESpotPlacementPolicy {
+	return &gkev1.GKESpotPlacementPolicy{
+		TypeMeta:   metav1.TypeMeta{APIVersion: gkev1.GroupVersion.String(), Kind: "GKESpotPlacementPolicy"},
 		ObjectMeta: metav1.ObjectMeta{Name: placementPolicyName},
 		Spec:       spec,
 	}
@@ -194,7 +198,9 @@ func withRequiredNodeAffinity(terms ...corev1.NodeSelectorTerm) podOpt {
 }
 
 func spotToleration() corev1.Toleration {
-	return corev1.Toleration{Key: gkeSpotLabel, Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectNoSchedule}
+	return corev1.Toleration{
+		Key: gkeSpotLabel, Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectNoSchedule,
+	}
 }
 
 func spotInReq() corev1.NodeSelectorRequirement {
@@ -272,27 +278,23 @@ func createExistingPod(pod *corev1.Pod) *corev1.Pod {
 	return created
 }
 
-// admitProbePod creates the Pod, returns the admitted (mutated) object, and immediately deletes it so it
-// is not counted as an existing Pod by later admissions.
+// admitProbePod sends the Pod through admission with a server-side dry run and returns the admitted (mutated)
+// object. The Pod is never persisted, so it is never counted as an existing Pod (or scheduled) by later admissions,
+// regardless of how quickly the webhook's informer cache observes deletions.
 func admitProbePod(g Gomega, pod *corev1.Pod) *corev1.Pod {
-	created, err := createPod(pod)
+	b, err := json.Marshal(pod)
 	g.Expect(err).NotTo(HaveOccurred())
-	forceDeletePod(created.Namespace, created.Name)
-	return created
+	out, err := kubectlJSON(b, "create", "--dry-run=server", "-f", "-", "-o", "json")
+	g.Expect(err).NotTo(HaveOccurred())
+	admitted := &corev1.Pod{}
+	g.Expect(json.Unmarshal(out, admitted)).To(Succeed(), "failed to decode admitted Pod")
+	return admitted
 }
 
-func expectWorkloadClassReady(name, ns string, withProfile bool) {
+func expectWorkloadClassReady(name, ns string) {
 	GinkgoHelper()
-	Eventually(func(g Gomega) {
-		validated, err := getConditionField("workloadclass", name, ns, workloadsv1.ConditionTypeValidated, "status")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(validated).To(Equal("True"))
-		if withProfile {
-			attached, err := getConditionField("workloadclass", name, ns, workloadsv1.ConditionTypePlacementPluginAttached, "status")
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(attached).To(Equal("True"))
-		}
-	}).Should(Succeed())
+	expectWorkloadClassCondition(name, ns, workloadsv1alpha1.ConditionTypePlacementPluginAttached, "True")
+	expectWorkloadClassCondition(name, ns, workloadsv1alpha1.ConditionTypePlacementValidated, "True")
 }
 
 func expectWorkloadClassCondition(name, ns, condType, status string) {
@@ -388,30 +390,13 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 	var nodeName string
 
 	BeforeAll(func() {
-		By("creating manager namespace")
-		_, err := utils.Run(exec.Command("kubectl", "create", "ns", namespace))
-		Expect(err).NotTo(HaveOccurred(), "Failed to create namespace")
-
-		By("labeling the namespace to enforce the restricted security policy")
-		_, err = utils.Run(exec.Command("kubectl", "label", "--overwrite", "ns", namespace,
-			"pod-security.kubernetes.io/enforce=restricted"))
-		Expect(err).NotTo(HaveOccurred(), "Failed to label namespace with restricted policy")
-
-		By("installing CRDs")
-		_, err = utils.Run(exec.Command("make", "install"))
-		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
-
-		By("deploying the controller-manager")
-		_, err = utils.Run(exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage)))
-		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
-
 		By("creating the test namespaces")
-		_, err = utils.Run(exec.Command("kubectl", "create", "ns", placementNS))
+		_, err := utils.Run(exec.Command("kubectl", "create", "ns", placementNS))
 		Expect(err).NotTo(HaveOccurred())
 		_, err = utils.Run(exec.Command("kubectl", "create", "ns", placementDefaultNS))
 		Expect(err).NotTo(HaveOccurred())
 		_, err = utils.Run(exec.Command("kubectl", "label", "--overwrite", "ns", placementDefaultNS,
-			"workloads.gke.io/enforced-class="+placementDefaultClass))
+			"workloads.x-k8s.io/enforced-class="+placementDefaultClass))
 		Expect(err).NotTo(HaveOccurred())
 
 		By("looking up a node to bind existing Pods to")
@@ -430,23 +415,15 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 		By("cleaning up test resources")
 		_, _ = utils.Run(exec.Command("kubectl", "label", "node", nodeName, gkeSpotLabel+"-"))
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", placementNS, placementDefaultNS, "--ignore-not-found"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "gkespotplacementpolicy", "--all"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclassguardrail", "--all"))
-
-		By("undeploying the controller-manager")
-		_, _ = utils.Run(exec.Command("make", "undeploy"))
-
-		By("uninstalling CRDs")
-		_, _ = utils.Run(exec.Command("make", "uninstall"))
-
-		By("removing manager namespace")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", namespace, "--ignore-not-found"))
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "gkespotplacementpolicy", placementPolicyName, "--ignore-not-found"))
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclassguardrail", "default", "--ignore-not-found"))
 	})
 
 	AfterEach(func() {
 		if CurrentSpecReport().Failed() {
 			By("Fetching controller manager pod logs")
-			out, err := utils.Run(exec.Command("kubectl", "logs", "-n", namespace, "-l", "control-plane=controller-manager", "--tail=-1"))
+			out, err := utils.Run(exec.Command("kubectl", "logs", "-n", namespace,
+				"-l", "app.kubernetes.io/name=gke-spot", "--tail=-1"))
 			if err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", out)
 			} else {
@@ -464,13 +441,11 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclass", "--all", "-n", ns))
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "pod", "--all", "-n", ns, "--grace-period=0", "--force"))
 		}
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "gkespotplacementpolicy", "--all"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclassguardrail", "--all"))
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "gkespotplacementpolicy", placementPolicyName, "--ignore-not-found"))
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "workloadclassguardrail", "default", "--ignore-not-found"))
 		_, _ = utils.Run(exec.Command("kubectl", "label", "node", nodeName, gkeSpotLabel+"-"))
 	})
 
-	SetDefaultEventuallyTimeout(2 * time.Minute)
-	SetDefaultEventuallyPollingInterval(2 * time.Second)
 	// expectPodsNotMutated repeatedly admits Pods and asserts none are mutated.
 	expectPodsNotMutated := func(newPod func() *corev1.Pod) {
 		GinkgoHelper()
@@ -492,58 +467,80 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 		}, consistentlyDuration, consistentlyInterval).Should(Succeed())
 	}
 
+	// expectRequiredSpotConsistently is like expectPreferredSpotConsistently for Pods that require Spot. With no Pods
+	// in the webhook's cache yet, the Spot share is 0 and the webhook also places Pods on Spot, so the Consistently
+	// check makes sure the result still holds once the cache has observed the existing Pods.
+	expectRequiredSpotConsistently := func(app string) {
+		GinkgoHelper()
+		Eventually(func(g Gomega) {
+			expectRequiredSpot(g, admitProbePod(g, newPlacementPod(app)))
+		}).Should(Succeed())
+		Consistently(func(g Gomega) {
+			expectRequiredSpot(g, admitProbePod(g, newPlacementPod(app)))
+		}, consistentlyDuration, consistentlyInterval).Should(Succeed())
+	}
+
 	Context("When the Pod should not be mutated", func() {
 		It("does not mutate Pods that match no WorkloadClass", func() {
 			expectPodsNotMutated(func() *corev1.Pod { return newPlacementPod("no-match") })
 		})
 
-		It("does not mutate Pods whose WorkloadClass has no CapacityStrategy", func() {
-			const app = "no-capacity-strategy"
-			Expect(applyObject(newPlacementWorkloadClass(app, nil))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, false)
+		DescribeTable("does not claim WorkloadClasses outside this plugin's scope",
+			func(app string, wc *workloadsv1alpha1.WorkloadClass) {
+				Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{}))).To(Succeed())
+				Expect(applyObject(wc)).To(Succeed())
+				expectWorkloadClassCondition(app, placementNS, workloadsv1alpha1.ConditionTypeValidated, "True")
+				expectPodsNotMutated(func() *corev1.Pod { return newPlacementPod(app) })
+				for _, condition := range []string{workloadsv1alpha1.ConditionTypePlacementPluginAttached,
+					workloadsv1alpha1.ConditionTypePlacementValidated, workloadsv1alpha1.ConditionTypeInFallback} {
+					status, err := getConditionField("workloadclass", app, placementNS, condition, "status")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(status).To(BeEmpty(), "unexpected %s", condition)
+				}
+			},
+			Entry("no capacity strategy or profile", "no-strategy", newPlacementWorkloadClass("no-strategy", nil)),
+			Entry("no profile", "no-profile", newPlacementWorkloadClass("no-profile", &workloadsv1alpha1.CapacityStrategy{})),
+			Entry("another kind", "other-kind", newPlacementWorkloadClass("other-kind", &workloadsv1alpha1.CapacityStrategy{},
+				withProfileRef(gkev1.GroupVersion.Group, "OtherPolicy", placementPolicyName))),
+			Entry("same kind, different group", "other-group", newPlacementWorkloadClass("other-group",
+				&workloadsv1alpha1.CapacityStrategy{}, withProfileRef(workloadsv1alpha1.GroupVersion.Group,
+					gkev1.GKESpotPlacementPolicyKind, placementPolicyName))),
+		)
 
-			expectPodsNotMutated(func() *corev1.Pod { return newPlacementPod(app) })
-		})
-
-		It("does not mutate Pods whose WorkloadClass references a different infrastructure profile kind", func() {
-			const app = "other-profile"
-			wc := newPlacementWorkloadClass(app, &workloadsv1.CapacityStrategy{},
-				withProfileRef("karpenter.example.io", "KarpenterSpotPolicy", "other"))
-			Expect(applyObject(wc)).To(Succeed())
-
-			expectPodsNotMutated(func() *corev1.Pod { return newPlacementPod(app) })
-		})
-
-		It("does not mutate Pods while the referenced GKESpotPlacementPolicy is missing, then mutates once it is created", func() {
+		It("does not mutate Pods while the referenced GKESpotPlacementPolicy is missing, "+
+			"then mutates once it is created", func() {
 			const app = "missing-policy"
-			Expect(applyObject(newPlacementWorkloadClass(app, &workloadsv1.CapacityStrategy{}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassCondition(app, placementNS, workloadsv1.ConditionTypePlacementPluginAttached, "False")
+			Expect(applyObject(newPlacementWorkloadClass(
+				app, &workloadsv1alpha1.CapacityStrategy{}, withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassCondition(app, placementNS, workloadsv1alpha1.ConditionTypePlacementPluginAttached, "False")
 
 			expectPodsNotMutated(func() *corev1.Pod { return newPlacementPod(app) })
 
 			By("creating the referenced GKESpotPlacementPolicy")
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{}))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{}))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS)
 
 			Eventually(func(g Gomega) {
 				expectRequiredSpot(g, admitProbePod(g, newPlacementPod(app)))
 			}).Should(Succeed())
 		})
 
-		It("does not mutate Pods while a guardrail invalidates the GKESpotPlacementPolicy, then mutates once it is removed", func() {
+		It("does not mutate Pods while a guardrail invalidates the GKESpotPlacementPolicy, "+
+			"then mutates once it is removed", func() {
 			const app = "guardrail-forbidden"
 			Eventually(func() error { return applyManifest(placementForbiddenGuardrailYAML) }).Should(Succeed())
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{}))).To(Succeed())
-			Expect(applyObject(newPlacementWorkloadClass(app, &workloadsv1.CapacityStrategy{}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassCondition(app, placementNS, workloadsv1.ConditionTypePlacementPluginAttached, "False")
-			expectWorkloadClassCondition(app, placementNS, workloadsv1.ConditionTypeValidated, "False")
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{}))).To(Succeed())
+			Expect(applyObject(newPlacementWorkloadClass(
+				app, &workloadsv1alpha1.CapacityStrategy{}, withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassCondition(app, placementNS, workloadsv1alpha1.ConditionTypePlacementPluginAttached, "False")
+			expectWorkloadClassCondition(app, placementNS, workloadsv1alpha1.ConditionTypePlacementValidated, "False")
 
 			expectPodsNotMutated(func() *corev1.Pod { return newPlacementPod(app) })
 
 			By("deleting the WorkloadClassGuardrail")
 			_, err := utils.Run(exec.Command("kubectl", "delete", "workloadclassguardrail", "default"))
 			Expect(err).NotTo(HaveOccurred())
-			expectWorkloadClassReady(app, placementNS, true)
+			expectWorkloadClassReady(app, placementNS)
 
 			Eventually(func(g Gomega) {
 				expectRequiredSpot(g, admitProbePod(g, newPlacementPod(app)))
@@ -554,10 +551,13 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 	Context("When the WorkloadClass targets Spot with a GKESpotPlacementPolicy", func() {
 		It("requires Spot and targets the CustomComputeClass when FallbackAction is Fail", func() {
 			const app = "spot-fail-ccc"
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{CustomComputeClass: "spot-first"}))).To(Succeed())
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
+				CustomComputeClass: "spot-first",
+			}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFail}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+				&workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFail},
+				withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS)
 
 			Eventually(func(g Gomega) {
 				pod := admitProbePod(g, newPlacementPod(app))
@@ -567,9 +567,12 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 
 		It("does not override a compute class the Pod already selects", func() {
 			const app = "spot-user-ccc"
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{CustomComputeClass: "spot-first"}))).To(Succeed())
-			Expect(applyObject(newPlacementWorkloadClass(app, &workloadsv1.CapacityStrategy{}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
+				CustomComputeClass: "spot-first",
+			}))).To(Succeed())
+			Expect(applyObject(newPlacementWorkloadClass(
+				app, &workloadsv1alpha1.CapacityStrategy{}, withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS)
 
 			Eventually(func(g Gomega) {
 				pod := admitProbePod(g, newPlacementPod(app, withNodeSelector(gkeComputeClassLabel, "user-choice")))
@@ -577,14 +580,16 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 			}).Should(Succeed())
 		})
 
-		It("prefers Spot and restricts On-Demand fallback to the allowed machine families when FallbackAction is FallbackToOnDemand", func() {
+		It("prefers Spot and restricts On-Demand fallback to the allowed machine families "+
+			"when FallbackAction is FallbackToOnDemand", func() {
 			const app = "spot-fallback-families"
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
 				FallbackAllowedMachineFamilies: []string{"e2", "n2d"},
 			}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+				&workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFallbackToOnDemand},
+				withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS)
 
 			Eventually(func(g Gomega) {
 				pod := admitProbePod(g, newPlacementPod(app))
@@ -601,14 +606,17 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 
 		It("ANDs the placement requirements with the Pod's existing required node affinity", func() {
 			const app = "spot-and-affinity"
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
 				FallbackAllowedMachineFamilies: []string{"e2"},
 			}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+				&workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFallbackToOnDemand},
+				withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS)
 
-			zone := corev1.NodeSelectorRequirement{Key: "topology.kubernetes.io/zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-a"}}
+			zone := corev1.NodeSelectorRequirement{
+				Key: "topology.kubernetes.io/zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-a"},
+			}
 			Eventually(func(g Gomega) {
 				pod := admitProbePod(g, newPlacementPod(app,
 					withRequiredNodeAffinity(corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{zone}})))
@@ -628,10 +636,13 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 	Context("When the WorkloadClass targets On-Demand", func() {
 		It("pins the Pod to On-Demand and strips any Spot targeting when Type is OnDemand", func() {
 			const app = "on-demand"
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{CustomComputeClass: "spot-first"}))).To(Succeed())
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
+				CustomComputeClass: "spot-first",
+			}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{Type: workloadsv1.SpotPlacementTypeOnDemand}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+				&workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeOnDemand},
+				withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS)
 
 			Eventually(func(g Gomega) {
 				pod := admitProbePod(g, newPlacementPod(app, asPendingSpotPod()))
@@ -642,10 +653,10 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 
 		It("pins the Pod to On-Demand when SpotRatio is 0%", func() {
 			const app = "spot-ratio-zero"
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{}))).To(Succeed())
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{SpotRatio: "0%"}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+				&workloadsv1alpha1.CapacityStrategy{SpotRatio: "0%"}, withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS)
 
 			Eventually(func(g Gomega) {
 				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app)))
@@ -661,14 +672,12 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 			createExistingPod(newPlacementPod(app, asPendingSpotPod()))
 			createExistingPod(newPlacementPod(app, asPendingOnDemandPod()))
 
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{}))).To(Succeed())
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{SpotRatio: "50%"}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+				&workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}, withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS)
 
-			Eventually(func(g Gomega) {
-				expectRequiredSpot(g, admitProbePod(g, newPlacementPod(app)))
-			}).Should(Succeed())
+			expectRequiredSpotConsistently(app)
 		})
 
 		It("places the Pod on On-Demand once the target ratio is met", func() {
@@ -678,10 +687,10 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 			createExistingPod(newPlacementPod(app, asPendingSpotPod()))
 			createExistingPod(newPlacementPod(app, asPendingOnDemandPod()))
 
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{}))).To(Succeed())
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{SpotRatio: "50%"}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+				&workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}, withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS)
 
 			Eventually(func(g Gomega) {
 				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app)))
@@ -693,22 +702,20 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 			By("creating a Spot-targeted Pod bound to a non-Spot node (counts as On-Demand; next Pod: 0/2 Spot < 50%)")
 			createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
 
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{
-				Reversion: workloadsv1.SpotReversionPolicy{Action: workloadsv1.LazyReversionAction},
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
+				Reversion: gkev1.SpotReversionPolicy{Action: gkev1.LazyReversionAction},
 			}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{SpotRatio: "50%"}, withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+				&workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}, withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS)
 
-			Eventually(func(g Gomega) {
-				expectRequiredSpot(g, admitProbePod(g, newPlacementPod(app)))
-			}).Should(Succeed())
+			expectRequiredSpotConsistently(app)
 		})
 	})
 
 	Context("When the workload has fallen back to On-Demand", func() {
-		fallbackStrategy := func() *workloadsv1.CapacityStrategy {
-			return &workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}
+		fallbackStrategy := func() *workloadsv1alpha1.CapacityStrategy {
+			return &workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFallbackToOnDemand}
 		}
 
 		It("keeps new Pods on On-Demand when reversion is None", func() {
@@ -716,11 +723,11 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 			By("creating a Spot-targeted Pod running on a non-Spot node")
 			createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
 
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{
-				Reversion: workloadsv1.SpotReversionPolicy{Action: workloadsv1.NoneReversionAction},
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
+				Reversion: gkev1.SpotReversionPolicy{Action: gkev1.NoneReversionAction},
 			}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app, fallbackStrategy(), withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+			expectWorkloadClassReady(app, placementNS)
 
 			Eventually(func(g Gomega) {
 				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app)))
@@ -732,11 +739,11 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 			By("creating a Spot-targeted Pod running on a non-Spot node")
 			createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
 
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{
-				Reversion: workloadsv1.SpotReversionPolicy{Action: workloadsv1.LazyReversionAction},
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
+				Reversion: gkev1.SpotReversionPolicy{Action: gkev1.LazyReversionAction},
 			}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app, fallbackStrategy(), withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+			expectWorkloadClassReady(app, placementNS)
 
 			expectPreferredSpotConsistently(app)
 		})
@@ -750,11 +757,11 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 			By("creating a Spot-targeted Pod running on the Spot node")
 			createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
 
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{
-				Reversion: workloadsv1.SpotReversionPolicy{Action: workloadsv1.NoneReversionAction},
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
+				Reversion: gkev1.SpotReversionPolicy{Action: gkev1.NoneReversionAction},
 			}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app, fallbackStrategy(), withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+			expectWorkloadClassReady(app, placementNS)
 
 			expectPreferredSpotConsistently(app)
 		})
@@ -765,21 +772,22 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 			fallbackPod := createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
 			remainingPod := createExistingPod(newPlacementPod(app, asPendingOnDemandPod()))
 
-			Expect(applyObject(newPlacementPolicy(workloadsv1.GKESpotPlacementPolicySpec{
-				Reversion: workloadsv1.SpotReversionPolicy{Action: workloadsv1.NoneReversionAction},
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{
+				Reversion: gkev1.SpotReversionPolicy{Action: gkev1.NoneReversionAction},
 			}))).To(Succeed())
 			Expect(applyObject(newPlacementWorkloadClass(app, fallbackStrategy(), withSpotPolicyRef()))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, true)
+			expectWorkloadClassReady(app, placementNS)
 
 			By("verifying the controller reports InFallback=True")
-			expectWorkloadClassCondition(app, placementNS, workloadsv1.ConditionTypeInFallback, "True")
+			expectWorkloadClassCondition(app, placementNS, workloadsv1alpha1.ConditionTypeInFallback, "True")
 
 			By("deleting the fallback Pod, so only the InFallback condition records the fallback")
 			forceDeletePod(placementNS, fallbackPod.Name)
 
 			By("verifying InFallback stays latched and new Pods stay on On-Demand")
 			Consistently(func(g Gomega) {
-				status, err := getConditionField("workloadclass", app, placementNS, workloadsv1.ConditionTypeInFallback, "status")
+				status, err := getConditionField(
+					"workloadclass", app, placementNS, workloadsv1alpha1.ConditionTypeInFallback, "status")
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(status).To(Equal("True"))
 				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app)))
@@ -787,7 +795,7 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 
 			By("deleting the remaining Pod so the workload scales to zero")
 			forceDeletePod(placementNS, remainingPod.Name)
-			expectWorkloadClassCondition(app, placementNS, workloadsv1.ConditionTypeInFallback, "False")
+			expectWorkloadClassCondition(app, placementNS, workloadsv1alpha1.ConditionTypeInFallback, "False")
 
 			Eventually(func(g Gomega) {
 				expectPreferredSpot(g, admitProbePod(g, newPlacementPod(app)))
@@ -795,90 +803,20 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 		})
 	})
 
-	Context("When the WorkloadClass has no InfrastructureProfileRef", func() {
-		It("pins the Pod to On-Demand when Type is OnDemand", func() {
-			const app = "noref-on-demand"
-			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{Type: workloadsv1.SpotPlacementTypeOnDemand}))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, false)
-
-			Eventually(func(g Gomega) {
-				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app, asPendingSpotPod())))
-			}).Should(Succeed())
-		})
-
-		It("requires Spot with default settings when FallbackAction is Fail", func() {
-			const app = "noref-spot-fail"
-			Expect(applyObject(newPlacementWorkloadClass(app, &workloadsv1.CapacityStrategy{}))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, false)
-
-			Eventually(func(g Gomega) {
-				pod := admitProbePod(g, newPlacementPod(app))
-				expectRequiredSpot(g, pod)
-				g.Expect(pod.Spec.NodeSelector).NotTo(HaveKey(gkeComputeClassLabel))
-				g.Expect(requiredNodeTerms(pod)).To(BeEmpty())
-			}).Should(Succeed())
-		})
-
-		It("prefers Spot without machine family restrictions when FallbackAction is FallbackToOnDemand", func() {
-			const app = "noref-spot-fallback"
-			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, false)
-
-			Eventually(func(g Gomega) {
-				pod := admitProbePod(g, newPlacementPod(app))
-				expectPreferredSpot(g, pod)
-				g.Expect(requiredNodeTerms(pod)).To(BeEmpty())
-			}).Should(Succeed())
-		})
-
-		It("treats reversion as Lazy and targets Spot even when the workload is in fallback", func() {
-			const app = "noref-fallback"
-			By("creating a Spot-targeted Pod running on a non-Spot node")
-			createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
-
-			Expect(applyObject(newPlacementWorkloadClass(app,
-				&workloadsv1.CapacityStrategy{FallbackAction: workloadsv1.FallbackActionFallbackToOnDemand}))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, false)
-
-			expectPreferredSpotConsistently(app)
-		})
-
-		It("applies the SpotRatio using existing Pods", func() {
-			const app = "noref-ratio"
-			By("creating 1 Spot existing Pod (next Pod: 1/2 Spot is not < 50%)")
-			createExistingPod(newPlacementPod(app, asPendingSpotPod()))
-
-			Expect(applyObject(newPlacementWorkloadClass(app, &workloadsv1.CapacityStrategy{SpotRatio: "50%"}))).To(Succeed())
-			expectWorkloadClassReady(app, placementNS, false)
-
-			Eventually(func(g Gomega) {
-				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app)))
-			}).Should(Succeed())
-		})
-
-		It("does not mutate Pods when a guardrail invalidates the CapacityStrategy", func() {
-			const app = "noref-forbidden"
-			Eventually(func() error { return applyManifest(placementForbiddenGuardrailYAML) }).Should(Succeed())
-			Expect(applyObject(newPlacementWorkloadClass(app, &workloadsv1.CapacityStrategy{}))).To(Succeed())
-			expectWorkloadClassCondition(app, placementNS, workloadsv1.ConditionTypeValidated, "False")
-
-			expectPodsNotMutated(func() *corev1.Pod { return newPlacementPod(app) })
-		})
-	})
-
 	Context("When the namespace has an enforced WorkloadClass", func() {
-		It("applies the namespace's enforced WorkloadClass to Pods regardless of their labels and counts all Pods in the namespace", func() {
-			wc := &workloadsv1.WorkloadClass{
-				TypeMeta:   metav1.TypeMeta{APIVersion: workloadsv1.GroupVersion.String(), Kind: "WorkloadClass"},
+		It("applies the namespace's enforced WorkloadClass to Pods regardless of their labels "+
+			"and counts all Pods in the namespace", func() {
+			wc := &workloadsv1alpha1.WorkloadClass{
+				TypeMeta:   metav1.TypeMeta{APIVersion: workloadsv1alpha1.GroupVersion.String(), Kind: "WorkloadClass"},
 				ObjectMeta: metav1.ObjectMeta{Name: placementDefaultClass, Namespace: placementDefaultNS},
-				Spec: workloadsv1.WorkloadClassSpec{
-					CapacityStrategy: &workloadsv1.CapacityStrategy{SpotRatio: "50%"},
+				Spec: workloadsv1alpha1.WorkloadClassSpec{
+					CapacityStrategy: &workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"},
 				},
 			}
+			withSpotPolicyRef()(wc)
+			Expect(applyObject(newPlacementPolicy(gkev1.GKESpotPlacementPolicySpec{}))).To(Succeed())
 			Expect(applyObject(wc)).To(Succeed())
-			expectWorkloadClassReady(placementDefaultClass, placementDefaultNS, false)
+			expectWorkloadClassReady(placementDefaultClass, placementDefaultNS)
 
 			By("admitting a Pod with arbitrary labels into an empty namespace (0/1 Spot < 50%)")
 			Eventually(func(g Gomega) {

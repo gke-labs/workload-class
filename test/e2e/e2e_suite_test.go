@@ -19,10 +19,12 @@ limitations under the License.
 package e2e
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -30,76 +32,87 @@ import (
 	"github.com/gke-labs/workload-class/test/utils"
 )
 
-var (
-	// managerImage is the manager image to be built and loaded for testing.
-	managerImage = "example.com/workload-class:v0.0.1"
-	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
-	shouldCleanupCertManager = false
-
-	// namespace where the project is deployed in
-	namespace = "workload-class-system"
-	// metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
-	metricsRoleBindingName = "workload-class-metrics-binding"
+const (
+	managerImage = "example.com/gke-spot:v0.0.1"
+	namespace    = "gke-spot-system"
 )
 
-// TestE2E runs the e2e test suite to validate the solution in an isolated environment.
-// The default setup requires Kind and CertManager.
-//
-// To skip CertManager installation, set: CERT_MANAGER_INSTALL_SKIP=true
+// TestE2E runs the GKE plugin alongside the upstream controllers on a disposable Kind cluster.
 func TestE2E(t *testing.T) {
 	RegisterFailHandler(Fail)
-	_, _ = fmt.Fprintf(GinkgoWriter, "Starting workload-class e2e test suite\n")
-	RunSpecs(t, "e2e suite")
+	RunSpecs(t, "GKE Spot plugin e2e suite")
 }
 
 var _ = BeforeSuite(func() {
-	By("building the manager image")
-	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
-	_, err := utils.Run(cmd)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the manager image")
+	SetDefaultEventuallyTimeout(2 * time.Minute)
+	SetDefaultEventuallyPollingInterval(2 * time.Second)
 
-	// TODO(user): If you want to change the e2e test vendor from Kind,
-	// ensure the image is built and available, then remove the following block.
-	By("loading the manager image on Kind")
-	err = utils.LoadImageToKindClusterWithName(managerImage)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
+	By("checking that kubectl targets the dedicated Kind cluster")
+	cluster := os.Getenv("KIND_CLUSTER")
+	Expect(cluster).NotTo(BeEmpty(), "use make test-e2e to create an isolated Kind cluster")
+	current, err := utils.Run(exec.Command("kubectl", "config", "current-context"))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(strings.TrimSpace(current)).To(Equal("kind-" + cluster))
 
-	setupCertManager()
+	By("building and loading the plugin image")
+	_, err = utils.Run(exec.Command("make", "docker-build", "IMG="+managerImage))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(utils.LoadImageToKindClusterWithName(managerImage)).To(Succeed())
+
+	if os.Getenv("CERT_MANAGER_INSTALL_SKIP") != "true" && !utils.IsCertManagerCRDsInstalled() {
+		By("installing cert-manager")
+		Expect(utils.InstallCertManager()).To(Succeed())
+	}
+	installUpstream()
+
+	By("deploying the GKE plugin to a restricted namespace")
+	_, err = utils.Run(exec.Command("kubectl", "create", "ns", namespace))
+	Expect(err).NotTo(HaveOccurred())
+	_, err = utils.Run(exec.Command("kubectl", "label", "ns", namespace, "pod-security.kubernetes.io/enforce=restricted"))
+	Expect(err).NotTo(HaveOccurred())
+	_, err = utils.Run(exec.Command("make", "deploy", "IMG="+managerImage))
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(func() {
+		By("checking that uninstalling the plugin preserves the upstream APIs")
+		_, err := utils.Run(exec.Command("make", "undeploy"))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = utils.Run(exec.Command("kubectl", "get", "crd",
+			"workloadclasses.workloads.x-k8s.io", "workloadclassguardrails.workloads.x-k8s.io"))
+		Expect(err).NotTo(HaveOccurred())
+	})
+	_, err = utils.Run(exec.Command("kubectl", "rollout", "status", "deployment/gke-spot-controller-manager",
+		"-n", namespace, "--timeout=3m"))
+	Expect(err).NotTo(HaveOccurred())
+
+	// The Pod webhook fails open, so admission can succeed before the API server trusts the serving certificate.
+	By("waiting for cert-manager to inject the webhook CA bundles")
+	_, err = utils.Run(exec.Command("kubectl", "wait", "--for=jsonpath={.webhooks[0].clientConfig.caBundle}", "--timeout=2m",
+		"mutatingwebhookconfiguration/gke-spot-mutating-webhook-configuration",
+		"validatingwebhookconfiguration/gke-spot-validating-webhook-configuration",
+		"validatingwebhookconfiguration/workload-class-validating-webhook-configuration"))
+	Expect(err).NotTo(HaveOccurred())
 })
 
-var _ = AfterSuite(func() {
-	teardownCertManager()
-})
+// installUpstream uses the exact module under test. Only the test cluster receives upstream resources;
+// make deploy and make undeploy manage the plugin alone. Kind teardown cleans up the prerequisites.
+func installUpstream() {
+	By("building and loading the pinned upstream WorkloadClass image")
+	dir, err := utils.Run(exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/workload-class"))
+	Expect(err).NotTo(HaveOccurred())
+	dir = strings.TrimSpace(dir)
+	Expect(filepath.IsAbs(dir)).To(BeTrue())
+	const image = "example.com/workload-class:v0.0.1"
+	_, err = utils.Run(exec.Command("docker", "build", "-t", image, dir))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(utils.LoadImageToKindClusterWithName(image)).To(Succeed())
 
-// setupCertManager installs CertManager if needed for webhook tests.
-// Skips installation if CERT_MANAGER_INSTALL_SKIP=true or if already present.
-func setupCertManager() {
-	if os.Getenv("CERT_MANAGER_INSTALL_SKIP") == "true" {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping CertManager installation (CERT_MANAGER_INSTALL_SKIP=true)\n")
-		return
-	}
-
-	By("checking if CertManager is already installed")
-	if utils.IsCertManagerCRDsInstalled() {
-		_, _ = fmt.Fprintf(GinkgoWriter, "CertManager is already installed. Skipping installation.\n")
-		return
-	}
-
-	// Mark for cleanup before installation to handle interruptions and partial installs.
-	shouldCleanupCertManager = true
-
-	By("installing CertManager")
-	Expect(utils.InstallCertManager()).To(Succeed(), "Failed to install CertManager")
-}
-
-// teardownCertManager uninstalls CertManager if it was installed by setupCertManager.
-// This ensures we only remove what we installed.
-func teardownCertManager() {
-	if !shouldCleanupCertManager {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping CertManager cleanup (not installed by this suite)\n")
-		return
-	}
-
-	By("uninstalling CertManager")
-	utils.UninstallCertManager()
+	By("deploying the upstream API and controllers without the provisional upstream GKE policy")
+	overlay := GinkgoT().TempDir()
+	Expect(os.CopyFS(filepath.Join(overlay, "config"), os.DirFS(filepath.Join(dir, "config")))).To(Succeed())
+	Expect(os.CopyFS(overlay, os.DirFS("upstream"))).To(Succeed())
+	_, err = utils.Run(exec.Command("kubectl", "apply", "-k", overlay))
+	Expect(err).NotTo(HaveOccurred())
+	_, err = utils.Run(exec.Command("kubectl", "rollout", "status", "deployment/workload-class-controller-manager",
+		"-n", "workload-class-system", "--timeout=3m"))
+	Expect(err).NotTo(HaveOccurred())
 }

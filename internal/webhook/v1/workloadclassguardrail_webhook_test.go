@@ -17,192 +17,39 @@ limitations under the License.
 package v1
 
 import (
+	"context"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	workloadsv1 "github.com/gke-labs/workload-class/api/v1"
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
-var _ = Describe("WorkloadClassGuardrail Webhook", func() {
-	var (
-		obj       *workloadsv1.WorkloadClassGuardrail
-		validator WorkloadClassGuardrailCustomValidator
-	)
+var _ = Describe("GKE Spot guardrail validation", func() {
+	validator := &spotGuardrailValidator{}
+	ctx := context.Background()
 
-	BeforeEach(func() {
-		obj = &workloadsv1.WorkloadClassGuardrail{}
-		validator = WorkloadClassGuardrailCustomValidator{
-			Client: k8sClient,
-		}
-		Expect(validator).NotTo(BeNil(), "Expected validator to be initialized")
-		Expect(obj).NotTo(BeNil(), "Expected obj to be initialized")
+	It("rejects invalid GKE parameters on create and update, but allows deletion", func() {
+		valid := newFallbackGuardrail("default", `"50%"`)
+		invalid := newFallbackGuardrail("default", `"101%"`)
+		_, err := validator.ValidateCreate(ctx, invalid)
+		Expect(err).To(MatchError(ContainSubstring("maxFallbackRatio")))
+		_, err = validator.ValidateUpdate(ctx, valid, invalid)
+		Expect(err).To(MatchError(ContainSubstring("maxFallbackRatio")))
+		_, err = validator.ValidateDelete(ctx, invalid)
+		Expect(err).NotTo(HaveOccurred())
 	})
 
-	Context("When creating or updating WorkloadClassGuardrail under Validating Webhook", func() {
-		It("Should admit valid guardrail when no WorkloadClasses exist", func() {
-			obj = &workloadsv1.WorkloadClassGuardrail{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-guardrail"},
-			}
-			warnings, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(warnings).To(BeEmpty())
-		})
-
-		It("Should admit valid guardrail when compliant WorkloadClass exists", func() {
-			wc := &workloadsv1.WorkloadClass{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "wc-1",
-					Namespace: "default",
-				},
-			}
-			Expect(k8sClient.Create(ctx, wc)).To(Succeed())
-			defer func() { _ = k8sClient.Delete(ctx, wc) }()
-
-			obj = &workloadsv1.WorkloadClassGuardrail{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-guardrail"},
-			}
-			warnings, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(warnings).To(BeEmpty())
-		})
-
-		It("Should admit creation with a warning if an existing WorkloadClass violates the guardrail", func() {
-			wc := &workloadsv1.WorkloadClass{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "lax-workloadclass",
-					Namespace: "default",
-				},
-				Spec: workloadsv1.WorkloadClassSpec{
-					DisruptionPolicy: workloadsv1.DisruptionPolicy{
-						MaxNonDisruptionDurationDays: 30, // Violates the guardrail limit of 10
-					},
-				},
-			}
-			Expect(k8sClient.Create(ctx, wc)).To(Succeed())
-			defer func() { _ = k8sClient.Delete(ctx, wc) }()
-
-			obj = &workloadsv1.WorkloadClassGuardrail{
-				ObjectMeta: metav1.ObjectMeta{Name: "strict-guardrail"},
-				Spec: workloadsv1.WorkloadClassGuardrailSpec{
-					Constraints: workloadsv1.Constraints{
-						Disruption: workloadsv1.Disruption{
-							MaxNonDisruptionDurationDays: 10,
-						},
-					},
-				},
-			}
-			warnings, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(warnings).To(HaveLen(1))
-			Expect(warnings[0]).To(ContainSubstring("existing WorkloadClass 'default/lax-workloadclass' does not comply with this guardrail"))
-			Expect(warnings[0]).To(ContainSubstring("`maxNonDisruptionDurationDays` must be between 1 and 10, inclusive (guardrail limit), got 30"))
-		})
-
-		It("Should admit creation with a warning if an existing WorkloadClass omits a field the guardrail limits", func() {
-			wc := &workloadsv1.WorkloadClass{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "unbounded-workloadclass",
-					Namespace: "default",
-				},
-			}
-			Expect(k8sClient.Create(ctx, wc)).To(Succeed())
-			defer func() { _ = k8sClient.Delete(ctx, wc) }()
-
-			obj = &workloadsv1.WorkloadClassGuardrail{
-				ObjectMeta: metav1.ObjectMeta{Name: "strict-guardrail"},
-				Spec: workloadsv1.WorkloadClassGuardrailSpec{
-					Constraints: workloadsv1.Constraints{
-						Disruption: workloadsv1.Disruption{
-							DaysOfWeek:                   []string{"Saturday", "Sunday"},
-							MaxNonDisruptionDurationDays: 10,
-						},
-					},
-				},
-			}
-			warnings, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(warnings).To(HaveLen(1))
-			Expect(warnings[0]).To(ContainSubstring("`allowedDisruptionWindows` must be specified"))
-			Expect(warnings[0]).To(ContainSubstring("got 0 (0 means no limit)"))
-		})
-
-		It("Should deny creation if daysOfWeek is invalid", func() {
-			obj = &workloadsv1.WorkloadClassGuardrail{
-				ObjectMeta: metav1.ObjectMeta{Name: "invalid-days-guardrail"},
-				Spec: workloadsv1.WorkloadClassGuardrailSpec{
-					Constraints: workloadsv1.Constraints{
-						Disruption: workloadsv1.Disruption{
-							DaysOfWeek: []string{"Caturday"},
-						},
-					},
-				},
-			}
-			_, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("`daysOfWeek` must only contain"))
-			Expect(err.Error()).To(ContainSubstring("got 'Caturday'"))
-		})
-
-		It("Should deny creation if pluginConstraints are invalid", func() {
-			obj = &workloadsv1.WorkloadClassGuardrail{
-				ObjectMeta: metav1.ObjectMeta{Name: "invalid-plugin-guardrail"},
-				Spec: workloadsv1.WorkloadClassGuardrailSpec{
-					PluginConstraints: &workloadsv1.PluginConstraints{
-						Placement: []workloadsv1.PluginConstraint{{
-							Name: workloadsv1.PluginNameGKESpotPlacement,
-							Parameters: &apiextensionsv1.JSON{
-								Raw: []byte(`{"reversion":{"requiredReversionAction":"None","maxFallbackDuration":"2h"}}`),
-							},
-						}},
-					},
-				},
-			}
-			warnings, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("invalid pluginConstraints"))
-			Expect(err.Error()).To(ContainSubstring("reversion.maxFallbackDuration cannot be set when reversion.requiredReversionAction is None"))
-			Expect(warnings).NotTo(BeEmpty())
-		})
-
-		It("Should deny an update that makes pluginConstraints invalid", func() {
-			oldObj := &workloadsv1.WorkloadClassGuardrail{
-				ObjectMeta: metav1.ObjectMeta{Name: "plugin-guardrail"},
-			}
-			newObj := oldObj.DeepCopy()
-			newObj.Spec.PluginConstraints = &workloadsv1.PluginConstraints{
-				Placement: []workloadsv1.PluginConstraint{{
-					Name: workloadsv1.PluginNameGKESpotPlacement,
-					Parameters: &apiextensionsv1.JSON{
-						Raw: []byte(`{"enforcementMode":"InvalidMode"}`),
-					},
-				}},
-			}
-			warnings, err := validator.ValidateUpdate(ctx, oldObj, newObj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring(`invalid enforcementMode "InvalidMode"`))
-			Expect(warnings).NotTo(BeEmpty())
-		})
-
-		It("Should admit a guardrail with valid pluginConstraints", func() {
-			obj = &workloadsv1.WorkloadClassGuardrail{
-				ObjectMeta: metav1.ObjectMeta{Name: "valid-plugin-guardrail"},
-				Spec: workloadsv1.WorkloadClassGuardrailSpec{
-					PluginConstraints: &workloadsv1.PluginConstraints{
-						Placement: []workloadsv1.PluginConstraint{{
-							Name: workloadsv1.PluginNameGKESpotPlacement,
-							Parameters: &apiextensionsv1.JSON{
-								Raw: []byte(`{"enforcementMode":"Required","minSpotRatio":"50%","reversion":{"requiredReversionAction":"Active","maxFallbackDuration":"2h"}}`),
-							},
-						}},
-					},
-				},
-			}
-			warnings, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(warnings).To(BeEmpty())
-		})
+	It("does not validate disruption or other providers' parameters", func() {
+		obj := newFallbackGuardrail("default", `"50%"`)
+		obj.Spec.Constraints.Disruption.DaysOfWeek = []string{"Funday"}
+		other := newFallbackGuardrail("other", `"not-a-GKE-ratio"`).Spec.Constraints.Placement[0]
+		other.Name = "other-plugin"
+		obj.Spec.Constraints.Placement = append(obj.Spec.Constraints.Placement, other)
+		warnings, err := validator.ValidateCreate(ctx, obj)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(warnings).To(BeEmpty())
+		_, err = validator.ValidateUpdate(ctx, obj, &workloadsv1alpha1.WorkloadClassGuardrail{})
+		Expect(err).NotTo(HaveOccurred())
 	})
 })

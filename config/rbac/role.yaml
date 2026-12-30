@@ -6,10 +6,10 @@ metadata:
 rules:
 - apiGroups:
   - ""
+  resourceNames:
+  - cluster-autoscaler-status
   resources:
   - configmaps
-  - namespaces
-  - nodes
   verbs:
   - get
   - list
@@ -17,12 +17,12 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - namespaces
+  - nodes
   - pods
   verbs:
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - ""
@@ -39,46 +39,31 @@ rules:
   - create
   - patch
 - apiGroups:
-  - policy
-  resources:
-  - poddisruptionbudgets
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - workloads.gke.io
   resources:
   - gkespotplacementpolicies
-  - workloadclasses
-  - workloadclassguardrails
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - workloads.gke.io
-  resources:
-  - gkespotplacementpolicies/finalizers
-  - workloadclasses/finalizers
-  - workloadclassguardrails/finalizers
-  verbs:
-  - update
 - apiGroups:
   - workloads.gke.io
   resources:
   - gkespotplacementpolicies/status
-  - workloadclasses/status
-  - workloadclassguardrails/status
+  verbs:
+  - update
+- apiGroups:
+  - workloads.x-k8s.io
+  resources:
+  - workloadclasses
+  - workloadclassguardrails
   verbs:
   - get
-  - patch
+  - list
+  - watch
+- apiGroups:
+  - workloads.x-k8s.io
+  resources:
+  - workloadclasses/status
+  verbs:
   - update
